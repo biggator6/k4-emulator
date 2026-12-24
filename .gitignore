@@ -1,0 +1,17 @@
+# Build output
+/build*/
+*.log
+.DS_Store
+.vscode/
+.idea/
+
+# Kawai's ROMs and patch data must never be committed
+*.bin
+*.rom
+*.syx
+*.mid
+*.midi
+*.rar
+*.zip
+*.wav
+*.mp3
