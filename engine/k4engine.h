@@ -1,79 +1,18 @@
-// Kawai K4 single-patch engine. It turns a patch and MIDI events into sound-chip settings by itself.
+// Kawai K4 sound engine. It turns patches, multis, drum settings and MIDI events into sound-chip settings by itself.
 // The response curves are read at run time from a K4 firmware image that the user supplies; none are in this file.
 #pragma once
 #include <array>
 #include <cstring>
 #include "k4chips.h"
 namespace k4 {
-class Engine {
- public:
-  static constexpr int kPatchBytes = 131;
-  Chips chips;
-  double tick = 0.003;             // seconds between envelope/LFO ticks (from the firmware's timer setting)
-  Engine(const std::vector<uint8_t>& firmware, const WaveRoms& w, double sampleRate) : chips(w, sampleRate), rom(&firmware), fs(sampleRate) {
-    static const uint8_t init[kPatchBytes]{}; setPatch(init);
-  }
-  void setPatch(const uint8_t* p) {
-    for (int v = 0; v < 16; v++) if (voice[v].held) release(v);
-    std::memcpy(patch.data(), p, kPatchBytes); buildPart();
-  }
-  // Changes the patch while notes sound, as when a control is moved. Filter settings follow at once,
-  // most other settings from the next note.
-  void editPatch(const uint8_t* p) { std::memcpy(patch.data(), p, kPatchBytes); buildPart(); }
-  void bend(int msb, int lsb) { bendRaw = std::clamp(msb * 2 + (lsb >> 6), 0, 255); controls(); }
-  void wheel(int v) { wheelRaw = v & 127; controls(); }
-  void pressure(int v) { pressRaw = v & 127; controls(); }
-  void volume(int v) { volRaw = v & 127; controls(); }
+constexpr int kPatchBytes = 131;
 
-  void noteOn(int note, int vel) {
-    if (!vel) return noteOff(note);
-    note = std::clamp(note, 0, 127);
-    const bool first = !anyHeld();
-    if (soloMode() && !first) for (int v = 0; v < 16; v++) if (voice[v].held) release(v);
-    const int n = pairs() ? 2 : 1, slot = allocate(n);
-    for (int k = 0; k < n; k++) {
-      Voice& v = voice[slot + k];
-      v = Voice{}; v.pair = k; v.note = note; v.held = true; v.age = ++clock;
-      for (int s = 0; s < 2; s++) {
-        const Src& q = src[2 * k + s];
-        v.vel[s] = T(0x987c + q.velCurve * 64 + (vel >> 1)) & 127;
-        v.ks[s] = T(0x9fe4 + q.ksCurve * 128 + note);
-        v.delay[s] = q.delay; v.on[s] = !q.delay;
-      }
-      v.fvel = v.vel[0]; v.fks = v.ks[0];
-    }
-    if (n == 2 && doubleMode()) { voice[slot + 1].fvel = voice[slot].fvel; voice[slot + 1].fks = voice[slot].fks; }
-    if (first) startLfos(vel, voice[slot].ks[0]);
-    startVoice(slot);
-    if (n == 2) { voice[slot + 1].lag = std::max(1, int(kLayerLag * fs)); lagging = true; }  // the CPU reaches the second layer slightly later
-  }
-  void noteOff(int note) { for (int v = 0; v < 16; v++) if (voice[v].held && voice[v].note == note) release(v); }
-  void allOff() { for (int v = 0; v < 16; v++) if (voice[v].held) release(v); }
-
-  double render() {
-    if ((tickPos += 1 / (tick * fs)) >= 1) { tickPos -= 1; onTick(); }
-    if (lagging) { lagging = false; for (int v = 0; v < 16; v++) if (voice[v].lag) { if (--voice[v].lag == 0) startVoice(v); else lagging = true; } }
-    return chips.render();
-  }
-
- private:
-  struct Src { int wave, coarse, track, fixed, fine, press, vib, velCurve, ksCurve, level, attack, decay, sustain, release,
-      velLevel, prsLevel, ksLevel, attVel, relVel, ks, delay, pressLevel; };
-  struct Fil { int cutoff, res, lfo, velCut, prsCut, ksCut, depth, depthVel, attack, decay, sustain, release, attVel, relVel, ks; };
-  struct Voice { bool held = false; int pair = 0, note = 0, vel[2]{}, ks[2]{}, fvel = 0, fks = 0, delay[2]{}, lag = 0; bool on[2]{};
-      int cut = 0, target = 0, step = 0; long age = 0; };
-  struct Lfo { int phase = 0, inc = 0, ramp = 0, rampInc = 0, out = 0x80, seed = 0xACE1; bool delayOn = false, full = true, wrapped = false; };
-  const std::vector<uint8_t>* rom;
-  double fs, tickPos = 0;
-  long clock = 0;
-  int bendRaw = 0x80, wheelRaw = 0, pressRaw = 0, volRaw = 127, tickNo = 0, volPatch = 0;
-  std::array<uint8_t, kPatchBytes> patch{};
-  Src src[4]{}; Fil fil[2]{}; Voice voice[16];
-  Lfo vibLfo, filLfo; int bendPhase = 0, bendInc = 0, bendDepth = 0; bool bending = false;
-
-  // ---- helpers -------------------------------------------------------------------------------------------
+// Read access to the firmware's tables, and the arithmetic that goes with them.
+struct Curves {
+  const std::vector<uint8_t>* rom = nullptr;
   int T(int a) const { return (*rom)[a & 0xffff]; }
   int W(int a) const { return T(a) | T(a + 1) << 8; }
+  static int hi(int a, int b) { return 2 * a * b >> 8 & 255; }
   static int sg(int p) { return p - 50; }                                  // -50..+50 patch values
   int curve(int table, int p) const { int x = sg(p), m = T(table + std::abs(x)); return x < 0 ? -m : m; }
   static int full(int v) { return v >= 127 ? 128 : v; }
@@ -82,23 +21,45 @@ class Engine {
     int m = std::abs(amount), x = amount < 0 ? v : 127 - v; return 127 - (2 * m * x >> 8 & 255); }
   static int timeMod(int amount, int v) { int m = std::abs(amount) * v >> 8; return amount < 0 ? m : -m; }
   int levelWord(int v) const { return W(0xa9e4 + 2 * std::clamp(v, 0, 127)); }
+};
+
+// How a part is used: the settings of one multi section. The defaults play a single patch by itself.
+struct PartSetup {
+  bool on = true, inMulti = false;
+  int transpose = 0, tune = 50;                                            // semitones; 0-100 with 50 in the middle
+  int level = 100, volume = 100, submix = -1;                              // section level, multi volume; submix -1 takes the patch's own
+};
+
+// One patch being played: its settings in the engine's units, its controllers and its LFOs.
+struct Part : Curves {
+  struct Src { int wave, coarse, track, fixed, fine, press, vib, velCurve, ksCurve, level, attack, decay, sustain, release,
+      velLevel, prsLevel, ksLevel, attVel, relVel, ks, delay, pressLevel; };
+  struct Fil { int cutoff, res, lfo, velCut, prsCut, ksCut, depth, depthVel, attack, decay, sustain, release, attVel, relVel, ks; };
+  struct Lfo { int phase = 0, inc = 0, ramp = 0, rampInc = 0, out = 0x80, seed = 0xACE1; bool delayOn = false, full = true, wrapped = false; };
+  std::array<uint8_t, kPatchBytes> patch{};
+  PartSetup setup;
+  Src src[4]{}; Fil fil[2]{};
+  int bendRaw = 0x80, wheelRaw = 0, pressRaw = 0, volRaw = 127, volPatch = 0, section = 0;
+  Lfo vibLfo, filLfo; int bendPhase = 0, bendInc = 0, bendDepth = 0; bool bending = false;
+
   bool twinMode() const { return patch[13] & 1; }
   bool doubleMode() const { return patch[13] & 2; }
   bool pairs() const { return patch[13] & 3; }
   bool soloMode() const { return (patch[13] >> 2 & 3) >= 2; }
   int shapeVib() const { return patch[14] >> 4 & 3; }
   int shapeFil() const { return patch[24] & 3; }
-  bool anyHeld() const { for (auto& v : voice) if (v.held) return true; return false; }
+  int submix() const { return setup.submix < 0 ? patch[12] & 7 : setup.submix; }
+  int level(int source) const { const int l = hi(T(0xac30 + source), volPatch); return std::min(127, setup.inMulti ? hi(section, l) : l); }
 
   void buildPart() {
     const auto& p = patch;
-    volPatch = T(0xabcb + (p[10] & 127));
+    volPatch = T(0xabcb + (p[10] & 127)); section = hi(T(0xac30 + setup.level), T(0xabcb + setup.volume));
     for (int i = 0; i < 4; i++) {
       Src& s = src[i];
       s.wave = (p[34 + i] & 1) << 7 | (p[38 + i] & 127);
       s.ksCurve = p[34 + i] >> 4 & 7; s.velCurve = p[54 + i] >> 2 & 7; s.press = p[54 + i] & 1; s.vib = p[54 + i] >> 1 & 1;
-      s.track = p[42 + i] >> 6 & 1; s.coarse = ((p[42 + i] & 63) << 6) - 0x600; s.fixed = ((p[46 + i] + 12) & 127) << 6;
-      s.fine = p[50 + i]; s.fine = sg(s.fine) < 0 ? -T(0xadf9 - sg(s.fine)) : T(0xadf9 + sg(s.fine));
+      s.track = p[42 + i] >> 6 & 1; s.coarse = ((p[42 + i] & 63) << 6) - 0x600 + (setup.transpose << 6); s.fixed = ((p[46 + i] + 12) & 127) << 6;
+      s.fine = curve(0xadf9, p[50 + i]) + setup.tune - 50;
       s.level = p[14] >> i & 1 ? 0 : p[58 + i];
       s.attack = p[62 + i]; s.decay = p[66 + i]; s.sustain = T(0xacc8 + p[70 + i]); s.release = p[74 + i];
       s.velLevel = curve(0xac95, p[78 + i]); s.prsLevel = curve(0xac95, p[82 + i]); s.ksLevel = curve(0xac95, p[86 + i]);
@@ -124,14 +85,13 @@ class Engine {
     controls();
   }
 
-  // ---- part-wide modulation --------------------------------------------------------------------------------
+  // ---- modulation shared by the voices of a part --------------------------------------------------------------------------------
   void controls() {
     const int pr = pressRaw;
     for (auto& s : src) {
       int v = scaleLevel(s.prsLevel, pr) + 2;
       s.pressLevel = 2 * v * volRaw >> 8 & 255;
     }
-    for (int v = 0; v < 16; v++) if (voice[v].held) for (int s = 0; s < 2; s++) if (voice[v].on[s]) sendLevels(v, s);
   }
   int wheelMode() const { return patch[15] >> 4 & 3; }
   int bendWords() const { int b = bendRaw - 128, m = full(std::abs(b)) * ((patch[15] & 15) << 3) >> 4; return b < 0 ? -m : m; }
@@ -190,9 +150,119 @@ class Engine {
     if ((l.phase += l.inc) > 0xffff) { l.phase &= 0xffff; l.wrapped = true; }
     if (!l.full && (l.ramp += l.rampInc) > 0xffff) { l.ramp = 0xffff; l.full = true; }
   }
+  void tick() {
+    if (bending) { if ((bendPhase += bendInc) > 0xffff) { bending = false; bendPhase = 0; } } else advance(vibLfo);
+    if (filLfo.delayOn) { if ((filDelay += filLfo.rampInc * 2) > 0xffff) filLfo.delayOn = false; } else advance(filLfo);
+    if (!bending) shape(vibLfo, shapeVib(), patch[23] < 50);
+    if (!filLfo.delayOn) shape(filLfo, shapeFil(), patch[27] < 50);
+  }
+};
 
+class Engine : private Curves {
+ public:
+  static constexpr int kPatchBytes = k4::kPatchBytes, kParts = 8, kDrumBytes = 682, kFirstDrum = 36, kDrums = 61;
+  Chips chips;
+  double tick = 0.003;             // seconds between envelope/LFO ticks (from the firmware's timer setting)
+  Engine(const std::vector<uint8_t>& firmware, const WaveRoms& w, double sampleRate) : chips(w, sampleRate), fs(sampleRate) {
+    rom = &firmware;
+    static const uint8_t init[kPatchBytes]{};
+    for (auto& P : part) { P.rom = rom; P.setup.on = &P == part; std::memcpy(P.patch.data(), init, kPatchBytes); P.buildPart(); }
+  }
+  // The part number is 0 for a single patch and the section number, 0-7, in a multi.
+  void setPatch(const uint8_t* p, int k = 0) { allOff(k); editPatch(p, k); }
+  // Changes the patch while notes sound, as when a control is moved. Filter settings follow at once,
+  // most other settings from the next note.
+  void editPatch(const uint8_t* p, int k = 0) { std::memcpy(part[k].patch.data(), p, kPatchBytes); part[k].buildPart(); update(k); }
+  void setSetup(const PartSetup& s, int k) { if (!s.on) allOff(k); part[k].setup = s; part[k].buildPart(); update(k); }
+  void setDrums(const uint8_t* d) { std::memcpy(drums.data(), d, kDrumBytes); drumVolume = std::min<int>(drums[1], 100); }
+  void bend(int msb, int lsb, int k = 0) { part[k].bendRaw = std::clamp(msb * 2 + (lsb >> 6), 0, 255); update(k); }
+  void wheel(int v, int k = 0) { part[k].wheelRaw = v & 127; update(k); }
+  void pressure(int v, int k = 0) { part[k].pressRaw = v & 127; update(k); }
+  void volume(int v, int k = 0) { part[k].volRaw = v & 127; update(k); }
+  void setDrumVolume(int v) { drumVolume = std::clamp(v, 0, 127); }        // volume messages replace the stored drum volume until it is set again
+
+  void noteOn(int note, int vel, int k = 0) {
+    if (!vel) return noteOff(note, k);
+    const Part& P = part[k];
+    note = std::clamp(note, 0, 127);
+    const bool first = !anyHeld(k);
+    if (P.soloMode() && !first) allOff(k);
+    const int n = P.pairs() ? 2 : 1, slot = allocate(n);
+    for (int j = 0; j < n; j++) {
+      Voice& v = voice[slot + j];
+      v = Voice{}; v.part = k; v.pair = j; v.paired = n == 2; v.note = note; v.held = true; v.age = ++clock;
+      for (int s = 0; s < 2; s++) {
+        const Part::Src& q = P.src[2 * j + s];
+        v.vel[s] = T(0x987c + q.velCurve * 64 + (vel >> 1)) & 127;
+        v.ks[s] = T(0x9fe4 + q.ksCurve * 128 + note);
+        v.delay[s] = q.delay; v.on[s] = !q.delay;
+      }
+      v.fvel = v.vel[0]; v.fks = v.ks[0];
+    }
+    if (n == 2 && P.doubleMode()) { voice[slot + 1].fvel = voice[slot].fvel; voice[slot + 1].fks = voice[slot].fks; }
+    if (first) part[k].startLfos(vel, voice[slot].ks[0]);
+    startVoice(slot);
+    if (n == 2) { voice[slot + 1].lag = std::max(1, int(kLayerLag * fs)); lagging = true; }  // the CPU reaches the second layer slightly later
+  }
+  void noteOff(int note, int k = 0) { for (int v = 0; v < 16; v++) if (mine(v, k) && voice[v].note == note) release(v); }
+  void allOff(int k) { for (int v = 0; v < 16; v++) if (mine(v, k)) release(v); }
+  void allOff() { for (int v = 0; v < 16; v++) if (voice[v].held) release(v); }
+
+  void drumOn(int note, int vel) {
+    if (note < kFirstDrum || note >= kFirstDrum + kDrums) return;
+    if (!vel) return drumOff(note);
+    const uint8_t* d = &drums[size_t(11 + 11 * (note - kFirstDrum))];
+    const int v = allocate(1);
+    Voice& q = voice[v];
+    q = Voice{}; q.drum = true; q.note = note; q.held = true; q.age = ++clock; q.on[0] = q.on[1] = true;
+    const int depth = curve(0xac95, std::min<int>(drums[2], 100)), curved = T(0x987c + (vel >> 1)) & 127;
+    const int byVel = 127 - hi(std::abs(depth), depth < 0 ? curved : 127 - curved);
+    for (int s = 0; s < 2; s++) {
+      const int wave = (d[s] & 1) << 7 | (d[2 + s] & 127), t = int(d[6 + s]) - 50;
+      int p = 0xf00 + 16 * t + (t < 0 ? 15 : 0);
+      while (p < 0) p += 768;
+      uint16_t* r = chips.osc[2 * v + s];
+      const int type = startWave(v, s, wave, p), decay = T(0xaae6 + std::min<int>(d[4 + s], 100));
+      r[0] = v % 8 << 12 | (type & 8) << 8 | r[0];
+      r[2] = 0xff00 | (type & 0x12); r[3] = decay << 8 | decay;
+      r[4] = 0xff00; r[5] = 0;
+      r[6] = levelWord(hi(byVel, hi(T(0xabcb + drumVolume), T(0xac30 + (d[8 + s] & 127)))));
+      chips.gateOsc(2 * v + s, true);
+    }
+    uint16_t* f = chips.flt[v];                                            // drums leave the filter open
+    f[0] = 0x7f80; f[1] = 0x3f00; f[3] = f[6] = 0; f[7] = 0x1fff; q.cut = q.target = 0x1fff;
+    f[4] = uint16_t(0x2000 | (v & 7) << 5 | (v >> 3) << 4 | (d[0] >> 4 & 7));
+    chips.gateFilter(v, true);
+  }
+  void drumOff(int note) { for (int v = 0; v < 16; v++) if (voice[v].held && voice[v].drum && voice[v].note == note) release(v); }
+
+  // Returns the sum of the eight submixes; chips.bus holds each of them.
+  double render() {
+    if ((tickPos += 1 / (tick * fs)) >= 1) { tickPos -= 1; onTick(); }
+    if (lagging) { lagging = false; for (int v = 0; v < 16; v++) if (voice[v].lag) { if (--voice[v].lag == 0) startVoice(v); else lagging = true; } }
+    return chips.render();
+  }
+
+ private:
+  using Src = Part::Src; using Fil = Part::Fil;
+  struct Voice { bool held = false, drum = false, paired = false; int part = 0, pair = 0, note = 0, vel[2]{}, ks[2]{}, fvel = 0, fks = 0, delay[2]{}, lag = 0; bool on[2]{};
+      int cut = 0, target = 0, step = 0; long age = 0; };
+  double fs, tickPos = 0;
+  long clock = 0;
+  int tickNo = 0, drumVolume = 0;
+  Part part[kParts];
+  std::array<uint8_t, kDrumBytes> drums{};
+  Voice voice[16];
   static constexpr double kLayerLag = 0.0005;  // measured in the emulator, whose instruction timing is approximate
   bool lagging = false;
+
+  bool mine(int v, int k) const { return voice[v].held && !voice[v].drum && voice[v].part == k; }
+  bool anyHeld(int k) const { for (int v = 0; v < 16; v++) if (mine(v, k)) return true; return false; }
+  void update(int k) {
+    part[k].controls();
+    for (int v = 0; v < 16; v++) if (mine(v, k)) for (int s = 0; s < 2; s++) if (voice[v].on[s]) sendLevels(v, s);
+  }
+
   void onTick() {
     for (int v = 0; v < 16; v++) {
       Voice& q = voice[v];
@@ -200,12 +270,10 @@ class Engine {
       if (q.step) { q.cut += q.step; if ((q.step > 0) == (q.cut >= q.target)) { q.cut = q.target; q.step = 0; } chips.flt[v][7] = q.cut; }
     }
     if (++tickNo & 3) return;
-    if (bending) { if ((bendPhase += bendInc) > 0xffff) { bending = false; bendPhase = 0; } } else advance(vibLfo);
-    if (filLfo.delayOn) { if ((filDelay += filLfo.rampInc * 2) > 0xffff) filLfo.delayOn = false; } else advance(filLfo);
-    if (!bending) shape(vibLfo, shapeVib(), patch[23] < 50);
-    if (!filLfo.delayOn) shape(filLfo, shapeFil(), patch[27] < 50);
+    for (auto& P : part) if (P.setup.on) P.tick();
     for (int v = 0; v < 16; v++) {
       Voice& q = voice[v];
+      if (q.drum) continue;
       for (int s = 0; s < 2; s++) if (chips.active(2 * v + s)) chips.osc[2 * v + s][1] = pitchWord(v, s);
       q.target = cutoffWord(v);
       int d = q.target - q.cut, m = std::abs(d), n = m > 255 ? 5 : T(0xbd32 + (m >> 3));
@@ -222,13 +290,17 @@ class Engine {
       long sc = (held ? 0 : ringing ? 1L << 40 : 2L << 40) + (1L << 39) - age;
       if (sc > score) { score = sc; best = v; }
     }
+    if (n == 1) {                                                          // taking one voice of a two-voice note ends that note
+      const int other = best ^ 1;
+      if (voice[best].paired && voice[other].paired && voice[other].held && voice[best].note == voice[other].note) release(other);
+    }
     return best;
   }
   int pitchIndex(int v, int s) const {
-    const Voice& q = voice[v]; const Src& c = src[2 * q.pair + s];
-    int p = (c.track ? c.coarse + (q.note << 6) : c.fixed) + c.fine + bendWords();
-    if (c.vib) p += vibratoWords();
-    if (c.press) p += pressBend();
+    const Voice& q = voice[v]; const Part& P = part[q.part]; const Src& c = P.src[2 * q.pair + s];
+    int p = (c.track ? c.coarse + (q.note << 6) : c.fixed) + c.fine + P.bendWords();
+    if (c.vib) p += P.vibratoWords();
+    if (c.press) p += P.pressBend();
     p += 1;                                                                // the firmware adds 9001h, not 9000h
     while (p >= 0x25c0) p -= 768;
     while (p < 0) p += 768;
@@ -242,15 +314,12 @@ class Engine {
     a += 6 * z;
     int st = W(a); return {type, st >> 12, st << 4 & 0xffff, W(a + 2), W(a + 4), hit | (type & 64 ? 128 : 0)};
   }
-  int pitchWord(int v, int s) const {
-    const Src& c = src[2 * voice[v].pair + s];
-    int p = pitchIndex(v, s);
-    if (c.wave < 96) {
-      int o = p / 768, i = p % 768 + 0x4c; if (i >= 768) i -= 768;
-      int w = W(0xa3e4 + 2 * i) - 0x2000; if (i < 0x4c) w += 0x1000;
-      return (w + (o << 12)) & 0xffff;
-    }
-    return pcmPitch(p, zones[v][s]);
+  int pitchWord(int v, int s) const { return waveWord(part[voice[v].part].src[2 * voice[v].pair + s].wave, pitchIndex(v, s), zones[v][s]); }
+  int waveWord(int wave, int p, int key) const {
+    if (wave >= 96) return pcmPitch(p, key);
+    int o = p / 768, i = p % 768 + 0x4c; if (i >= 768) i -= 768;
+    int w = W(0xa3e4 + 2 * i) - 0x2000; if (i < 0x4c) w += 0x1000;
+    return (w + (o << 12)) & 0xffff;
   }
   int pcmPitch(int p, int key) const {
     int o = key >> 7, k = key & 127;
@@ -267,28 +336,34 @@ class Engine {
     startFilter(v);  // always at note-on, even if both sources are delayed
   }
   void sendLevels(int v, int s) {
-    const Voice& q = voice[v]; const Src& c = src[2 * q.pair + s];
+    const Voice& q = voice[v]; const Part& P = part[q.part]; const Src& c = P.src[2 * q.pair + s];
     int a = scaleLevel(c.velLevel, q.vel[s]), b = scaleLevel(c.ksLevel, q.ks[s]);
     int l = 2 * ((2 * a * b >> 8) & 255) * c.pressLevel >> 8 & 255;
     uint16_t* r = chips.osc[2 * v + s];
     r[4] = levelWord(l); r[5] = levelWord(2 * c.sustain * l >> 8);
-    r[6] = levelWord(2 * T(0xac30 + c.level) * volPatch >> 8);
+    r[6] = levelWord(P.level(c.level));
+  }
+  // Sets pitch, start, loop and end, leaves the ROM bank in register 0 and returns the wave's type.
+  int startWave(int v, int s, int wave, int p) {
+    uint16_t* r = chips.osc[2 * v + s];
+    int type;
+    if (wave < 96) {
+      const int a = 0xb9ba + 3 * wave, o = std::clamp(p / 768 - 1, 0, 7);
+      type = T(a); r[0] = T(a + 1); r[8] = r[10] = (T(a + 2) + o) << 8; r[11] = r[8] + 256;
+    } else {
+      const Zone z = zone(wave - 96, p);
+      type = z.type; r[0] = z.bank; r[8] = z.start; r[10] = z.loop; r[11] = z.end; zones[v][s] = z.key;
+    }
+    r[1] = waveWord(wave, p, zones[v][s]);
+    return type;
   }
   void startSource(int v, int s) {
-    Voice& q = voice[v]; const Src& c = src[2 * q.pair + s];
+    Voice& q = voice[v]; const Part& P = part[q.part]; const Src& c = P.src[2 * q.pair + s];
     uint16_t* r = chips.osc[2 * v + s];
-    int p = pitchIndex(v, s), type, bank;
-    if (c.wave < 96) {
-      const int a = 0xb9ba + 3 * c.wave, o = std::clamp(p / 768 - 1, 0, 7);
-      type = T(a); bank = T(a + 1); r[8] = r[10] = (T(a + 2) + o) << 8; r[11] = r[8] + 256;
-    } else {
-      Zone z = zone(c.wave - 96, p);
-      type = z.type; bank = z.bank; r[8] = z.start; r[10] = z.loop; r[11] = z.end; zones[v][s] = z.key;
-    }
-    const bool am = !s && patch[13] >> (4 + q.pair) & 1;
-    const int home = q.pair && doubleMode() ? v - 1 : v;                    // double patches feed all four sources to the first filter
-    r[0] = (am ? 0x8000 : 0) | (home & 7) << 12 | (type & 8) << 8 | bank;
-    r[1] = pitchWord(v, s);
+    const int type = startWave(v, s, c.wave, pitchIndex(v, s));
+    const bool am = !s && P.patch[13] >> (4 + q.pair) & 1;
+    const int home = q.pair && P.doubleMode() ? v - 1 : v;                    // double patches feed all four sources to the first filter
+    r[0] = (am ? 0x8000 : 0) | (home & 7) << 12 | (type & 8) << 8 | r[0];
     const int att = std::clamp(c.attack + timeMod(c.attVel, q.vel[s]) + timeMod(c.ks, q.ks[s]), 0, 100);
     const int dec = std::clamp(c.decay + timeMod(c.ks, q.ks[s]), 0, 100);
     r[2] = T(0xaae6 + att) << 8 | (type & 0x12) | (am ? 4 : 0);
@@ -297,15 +372,15 @@ class Engine {
     chips.gateOsc(2 * v + s, true);
   }
   int cutoffWord(int v) const {
-    const Voice& q = voice[v]; const Fil& f = fil[q.pair];
+    const Voice& q = voice[v]; const Part& P = part[q.part]; const Fil& f = P.fil[q.pair];
     auto m = [](int a, int x) { int r = std::abs(a) * x >> 1; return a < 0 ? -r : r; };
-    int c = f.cutoff + m(f.velCut, q.fvel) + m(f.ksCut, q.fks) + wheelCutoff();
-    int pc = std::abs(f.prsCut) * full(pressRaw) >> 2; c += f.prsCut < 0 ? -pc : pc;
-    if (f.lfo) c += filterLfo();
+    int c = f.cutoff + m(f.velCut, q.fvel) + m(f.ksCut, q.fks) + P.wheelCutoff();
+    int pc = std::abs(f.prsCut) * full(P.pressRaw) >> 2; c += f.prsCut < 0 ? -pc : pc;
+    if (f.lfo) c += P.filterLfo();
     return std::clamp(c, 0, 0x1fff);
   }
   void startFilter(int v) {
-    Voice& q = voice[v]; const Fil& f = fil[q.pair];
+    Voice& q = voice[v]; const Part& P = part[q.part]; const Fil& f = P.fil[q.pair];
     uint16_t* r = chips.flt[v];
     r[0] = T(0xae2c + std::clamp(f.attack + timeMod(f.attVel, q.fvel) + timeMod(f.ks, q.fks), 0, 100)) << 7;
     r[1] = T(0xae2c + std::clamp(f.decay + timeMod(f.ks, q.fks), 0, 100)) << 7;
@@ -315,24 +390,26 @@ class Engine {
     if (d < 0) { t ^= 15; int lo = (t & 15) + 1; if (lo & 16) lo = 0; w = ((t & 0xf0) | lo) << 8 | 255; }
     r[6] = w >> 1 | (d < 0 ? 0x8000 : 0);
     q.cut = q.target = cutoffWord(v); q.step = 0; r[7] = q.cut;
-    const bool series = doubleMode() && !twinMode();
-    const int slot = v & 7, out = patch[12] & 7;
-    r[4] = 0x2000 | f.res << 10 | (series && q.pair ? 0x100 | ((slot - 1) << 4) | out : slot << 5 & 0xe0 | (v >> 3) << 4 | (series ? 8 : out));
+    const bool series = P.doubleMode() && !P.twinMode();
+    const int slot = v & 7, out = P.submix();
+    r[4] = 0x2000 | f.res << 10 | (series && q.pair ? 0x100 | ((slot - 1) << 4) | out : (slot << 5 & 0xe0) | (v >> 3) << 4 | (series ? 8 : out));
     chips.gateFilter(v, true);
   }
   // The K4 ignores real release velocity: it runs a fixed 64 through the keyboard curve, then the source curve.
   int releaseVel(int curve) const { return T(0x987c + curve * 64 + (T(0x983c + 32) >> 1)) & 127; }
   void release(int v) {
-    Voice& q = voice[v]; const Fil& f = fil[q.pair];
+    Voice& q = voice[v];
+    if (q.drum) { q.held = false; q.age = ++clock; for (int s = 0; s < 2; s++) chips.gateOsc(2 * v + s, false); chips.flt[v][4] &= 0xdfff; chips.gateFilter(v, false); return; }
+    const Part& P = part[q.part]; const Fil& f = P.fil[q.pair];
     q.held = false; q.lag = 0; q.age = ++clock;
     for (int s = 0; s < 2; s++) {
-      const Src& c = src[2 * q.pair + s];
+      const Src& c = P.src[2 * q.pair + s];
       uint16_t* r = chips.osc[2 * v + s];
       r[3] = (r[3] & 0xff00) | T(0xaae6 + std::clamp(c.release + timeMod(c.relVel, releaseVel(c.velCurve)), 0, 100));
       chips.gateOsc(2 * v + s, false); q.delay[s] = 0;
     }
-    chips.flt[v][1] = T(0xae2c + std::clamp(f.release + timeMod(f.relVel, releaseVel(src[2 * q.pair].velCurve)), 0, 100)) << 7;
-    chips.flt[v][4] &= ~0x2000;
+    chips.flt[v][1] = T(0xae2c + std::clamp(f.release + timeMod(f.relVel, releaseVel(P.src[2 * q.pair].velCurve)), 0, 100)) << 7;
+    chips.flt[v][4] &= 0xdfff;
     chips.gateFilter(v, false);
   }
 };

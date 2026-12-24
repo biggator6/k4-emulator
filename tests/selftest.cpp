@@ -11,6 +11,67 @@ static float play(Processor& p, juce::MidiBuffer m, int blocks) {
   return peak;
 }
 static juce::MidiBuffer one(const juce::MidiMessage& m) { juce::MidiBuffer b; b.addEvent(m, 0); return b; }
+static const Field& find(const std::vector<Field>& list, const juce::String& id) { for (auto& f : list) if (f.id == id) return f; std::abort(); }
+static void multisAndDrums(Processor& p, const PatchBank& expected, const juce::File& bankFile) {
+  using M = juce::MidiMessage;
+  p.loadPatches(bankFile);
+  auto quiet = [&] { for (int c = 1; c <= 16; ++c) play(p, one(M::allNotesOff(c)), 1); return play(p, {}, 1500); };
+  int sounding = 0, same = 0;
+  for (int i = 0; i < 64; ++i) {
+    p.loadMulti(i); same += p.name() == patchName(expected.multis[(size_t) i].data());
+    float peak = 0;
+    for (int note : {48, 72}) { peak = juce::jmax(peak, play(p, one(M::noteOn(1, note, 0.9f)), 150)); play(p, one(M::allNotesOff(1)), 60); }
+    sounding += peak > 0.003f;
+  }
+  check(same == 64 && sounding == 64, "multis that sound: " + juce::String(sounding) + "/64");
+
+  // One section, on channel 3, upper half of the keyboard, loud notes only.
+  auto set = [&](int section, const char* id, int v) { p.setMultiValue(find(sectionFields(), id), sectionStart(section), v); };
+  p.loadMulti(0);
+  for (int s = 0; s < 8; ++s) set(s, "mute", 1);
+  set(2, "mute", 0); set(2, "channel", 2); set(2, "source", 1); set(2, "low", 60); set(2, "high", 127); set(2, "velocity", 1); set(2, "single", 1); set(2, "level", 100);
+  quiet();
+  auto level = [&](const M& m) { const float v = play(p, one(m), 60); quiet(); return v; };
+  const float yes = level(M::noteOn(3, 64, (juce::uint8) 100));
+  const float wrongChannel = level(M::noteOn(1, 64, (juce::uint8) 100)), below = level(M::noteOn(3, 59, (juce::uint8) 100)), soft = level(M::noteOn(3, 64, (juce::uint8) 40));
+  p.keyboard.noteOn(1, 64, 0.9f); const float window = play(p, {}, 60); p.keyboard.noteOff(1, 64, 0); quiet();
+  set(2, "source", 2); p.keyboard.noteOn(1, 64, 0.9f); const float both = play(p, {}, 60); p.keyboard.noteOff(1, 64, 0); quiet();
+  const float limit = yes * 0.02f;
+  check(yes > 0.01f && both > 0.01f && juce::jmax(wrongChannel, below, soft, window) < limit, "sections follow channel, zone, velocity and key source");
+  set(2, "level", 40); const float less = level(M::noteOn(3, 64, (juce::uint8) 100)); set(2, "level", 100);
+  check(less < 0.7f * yes && less > 0.0f, "section level works");
+
+  p.setName("Mine"); p.storeProgram();
+  juce::MemoryBlock st; p.getStateInformation(st);
+  { Processor q; q.setStateInformation(st.getData(), (int) st.getSize());
+    check(q.multiMode() && q.multiProgram() == 0 && q.name() == "Mine" && q.multiValue(find(sectionFields(), "channel"), sectionStart(2)) == 2
+          && q.memory().multis == p.memory().multis && q.memory().drums == p.memory().drums, "multis and drums survive save and reload"); }
+
+  play(p, one(M::programChange(1, 64 + 9)), 1); juce::MessageManager::getInstance()->runDispatchLoopUntil(150);
+  check(p.multiMode() && p.multiProgram() == 9 && p.name() == patchName(expected.multis[9].data()), "program change 65-128 selects a multi");
+
+  int drums = 0;
+  p.loadProgram(0); quiet();
+  for (int k = 0; k < 61; ++k) { drums += play(p, one(M::noteOn(10, 36 + k, 0.95f)), 60) > 0.003f; play(p, one(M::noteOff(10, 36 + k)), 40); }
+  check(drums >= 60, "drum keys that sound: " + juce::String(drums) + "/61");
+  auto& level1 = find(drumKeyFields(), "level1"); auto& level2 = find(drumKeyFields(), "level2");
+  quiet(); p.setDrumValue(level1, drumKeyStart(0), 0); p.setDrumValue(level2, drumKeyStart(0), 0);
+  check(level(M::noteOn(10, 36, 0.95f)) < 0.002f, "drum key settings work");
+
+  { Processor q; auto tmp = juce::File::createTempFile("syx");     // without multis and drums, those are left out of the file
+    q.savePatches(tmp); PatchBank b; auto n = b.load(tmp); check(n.singles == 64 && n.effects == 32 && n.multis == 0 && !b.haveDrums, "a bank without multis stays without");
+    q.setDrumValue(level1, drumKeyStart(3), 77); q.savePatches(tmp); PatchBank c; n = c.load(tmp);
+    check(n.drums == 1 && level1.get(c.drums.data() + drumKeyStart(3)) == 77 && n.effects == 32, "drums can be saved by themselves"); tmp.deleteFile(); }
+  p.loadPatches(bankFile); p.loadProgram(0); quiet();
+}
+static void snapshot(juce::Component& c, const juce::File& f) {
+  juce::PNGImageFormat png; juce::FileOutputStream os{f}; os.setPosition(0); os.truncate();
+  png.writeImageToStream(c.createComponentSnapshot(c.getLocalBounds(), true, 1.0f), os);
+}
+static void click(juce::Component& c, const juce::String& text) {
+  if (auto* b = dynamic_cast<juce::TextButton*>(&c); b && b->getButtonText() == text) b->onClick();
+  for (auto* child : c.getChildren()) click(*child, text);
+}
 int main(int argc, char** argv) {
   juce::ScopedJuceInitialiser_GUI gui;
   if (argc < 3) return 2;
@@ -23,7 +84,7 @@ int main(int argc, char** argv) {
   p.prepareToPlay(48000, 256);
   check(play(p, one(juce::MidiMessage::noteOn(1, 60, 1.0f)), 100) > 0.01f, "Init patch sounds");
   play(p, one(juce::MidiMessage::allNotesOff(1)), 400);
-  { const auto n = p.loadPatches(bankFile); check(n.singles == 64 && n.effects >= 31, "patches loaded: " + juce::String(n.singles) + ", effects: " + juce::String(n.effects)); }
+  { const auto n = p.loadPatches(bankFile); check(n.singles == 64 && n.effects >= 31 && n.multis == 64 && n.drums == 1, "patches loaded: " + juce::String(n.singles) + ", effects: " + juce::String(n.effects)); }
 
   PatchBank expected; expected.load(bankFile);
   int same = 0, sameFx = 0, sounding = 0;
@@ -78,6 +139,7 @@ int main(int argc, char** argv) {
     fine = fine && tail < 4.0f; heard = heard && tail > 0.001f;
   }
   check(fine && heard, "all 16 effects sound and stay in range");
+  multisAndDrums(p, expected, bankFile);
 
   if (argc > 5) {
     p.loadProgram(juce::String(argv[4]).getIntValue()); p.prepareToPlay(48000, 256);
@@ -93,8 +155,9 @@ int main(int argc, char** argv) {
     p.loadProgram(17);
     std::unique_ptr<juce::AudioProcessorEditor> ed(p.createEditor());
     juce::MessageManager::getInstance()->runDispatchLoopUntil(200);
-    juce::PNGImageFormat png; juce::FileOutputStream os{juce::File(argv[6])}; os.setPosition(0); os.truncate();
-    png.writeImageToStream(ed->createComponentSnapshot(ed->getLocalBounds(), true, 1.0f), os);
+    const juce::File png(argv[6]);
+    snapshot(*ed, png);
+    for (const char* page : {"Multis", "Drums"}) { click(*ed, page); juce::MessageManager::getInstance()->runDispatchLoopUntil(200); snapshot(*ed, png.getSiblingFile(png.getFileNameWithoutExtension() + "_" + juce::String(page).toLowerCase() + ".png")); }
   }
   std::cout << (failures ? "FAILED" : "all passed") << std::endl;
   return failures != 0;

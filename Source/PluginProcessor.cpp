@@ -49,17 +49,21 @@ void Processor::setRomFolder(const juce::File& folder) {
   }
   ++revision;
 }
+static void setEffect(k4::EffectUnit& unit, const EffectPatch& e) {
+  const auto c = readEffect(e, 0);
+  unit.set({c.type, c.p1, c.p2, c.p3}, e.data() + laneStart(0));
+}
 void Processor::makeEngine() {
   if (!roms) return;
   auto e = std::make_unique<k4::Engine>(roms->firmware, roms->waves, getSampleRate());
   const auto p = editedPatch();
   e->setPatch(p.data());
   auto fx = std::make_unique<k4::EffectUnit>(roms->firmware, getSampleRate());
-  const auto c = readEffect(editedEffect(), submixOf(p));
-  fx->set({c.type, c.p1, c.p2, c.p3}, c.pan, c.send1, c.send2);
+  const auto fxNow = multiMode() ? multiEffect : editedEffect();
+  setEffect(*fx, fxNow);
   const juce::SpinLock::ScopedLockType sl(lock);
-  std::swap(engine, e); std::swap(effects, fx); playingEffect = c;
-  playing = p; dc = 0; pedal = false; std::fill(std::begin(sustained), std::end(sustained), false);
+  std::swap(engine, e); std::swap(effects, fx); playingEffect = fxNow;
+  playing = p; playingMulti = false; stale = true; std::fill(std::begin(dc), std::end(dc), 0.0); releasePedals();
 }
 void Processor::prepareToPlay(double, int) { makeEngine(); lastGain = juce::Decibels::decibelsToGain(gain->load()); }
 bool Processor::isBusesLayoutSupported(const BusesLayout& l) const {
@@ -89,7 +93,7 @@ void Processor::setControl(size_t i, int value) {
   if (! juce::approximatelyEqual(v, param->getValue())) param->setValueNotifyingHost(v);
 }
 void Processor::showEffect(const EffectPatch& e, int number, int submix) {
-  effectBase = e;
+  { const juce::SpinLock::ScopedLockType sl(lock); effectBase = e; }
   const auto c = readEffect(e, submix);
   size_t i = fxFirst;
   for (int v : {c.type, c.p1, c.p2, c.p3, c.pan, c.send1, c.send2}) setControl(i++, v);
@@ -105,24 +109,52 @@ void Processor::showPatch(const Patch& p, const EffectPatch* effect) {
 }
 void Processor::loadProgram(int i) {
   current = juce::jlimit(0, 63, i);
+  { const juce::SpinLock::ScopedLockType sl(lock); inMulti = false; stale = true; }
   showPatch(bank.patches[(size_t) current]);
 }
+void Processor::loadMulti(int i) {
+  { const juce::SpinLock::ScopedLockType sl(lock);
+    currentMulti = juce::jlimit(0, 63, i);
+    multi = bank.multis[(size_t) currentMulti]; multiEffect = bank.effects[(size_t) k4::multiEffect(multi.data())];
+    inMulti = true; stale = true; }
+  ++revision;
+}
 void Processor::storeProgram() {
-  const auto p = editedPatch();
-  const auto e = editedEffect();
-  { const juce::SpinLock::ScopedLockType sl(lock); bank.patches[(size_t) current] = p; bank.effects[(size_t) shownEffect.load()] = e; }
+  if (multiMode()) {
+    const juce::SpinLock::ScopedLockType sl(lock);
+    updateChecksum(multi); updateChecksum(multiEffect);
+    bank.multis[(size_t) currentMulti] = multi; bank.effects[(size_t) k4::multiEffect(multi.data())] = multiEffect; bank.haveMultis = true;
+  } else {
+    const auto p = editedPatch();
+    const auto e = editedEffect();
+    const juce::SpinLock::ScopedLockType sl(lock);
+    bank.patches[(size_t) current] = p; bank.effects[(size_t) shownEffect.load()] = e; stale = true;
+  }
   ++revision;
 }
 void Processor::setName(const juce::String& n) {
-  { const juce::SpinLock::ScopedLockType sl(lock); setPatchName(base, n); }
+  { const juce::SpinLock::ScopedLockType sl(lock); setPatchName(multiMode() ? multi.data() : base.data(), n); }
   ++revision;
 }
+template <size_t N> void Processor::edit(std::array<uint8_t, N>& data, const Field& f, size_t offset, int value) {
+  { const juce::SpinLock::ScopedLockType sl(lock); f.set(data.data() + offset, value); stale = true; }
+  updateHostDisplay(ChangeDetails().withNonParameterStateChanged(true));
+}
+void Processor::setMultiValue(const Field& f, size_t offset, int value) {
+  const int before = k4::multiEffect(multi.data());
+  edit(multi, f, offset, value);
+  const int now = k4::multiEffect(multi.data());
+  if (now != before) { const juce::SpinLock::ScopedLockType sl(lock); multiEffect = bank.effects[(size_t) now]; }
+}
+void Processor::setMultiEffectValue(const Field& f, size_t offset, int value) { edit(multiEffect, f, offset, value); }
+void Processor::setDrumValue(const Field& f, size_t offset, int value) { bank.haveDrums = true; edit(bank.drums, f, offset, value); }
 PatchBank::Found Processor::loadPatches(const juce::File& f) {
   auto fresh = bank;
   const auto n = fresh.load(f);
-  if (n.singles + n.effects == 0) return n;
-  { const juce::SpinLock::ScopedLockType sl(lock); bank = fresh; }
-  loadProgram(n.singles >= 64 ? 0 : current);
+  if (n.total() == 0) return n;
+  { const juce::SpinLock::ScopedLockType sl(lock); bank = fresh; stale = true; }
+  if (multiMode()) loadMulti(n.multis >= 64 ? 0 : currentMulti);
+  else loadProgram(n.singles >= 64 ? 0 : current);
   return n;
 }
 bool Processor::savePatches(const juce::File& f) const {
@@ -130,6 +162,7 @@ bool Processor::savePatches(const juce::File& f) const {
   return f.replaceWithData(mb.getData(), mb.getSize());
 }
 void Processor::timerCallback() {
+  if (const int m = pendingMulti.exchange(-1); m >= 0) { currentMulti = m; ++revision; }
   const int p = pending.load();
   if (p < 0) {                                 // let the effect controls follow a new effect number or submix
     const auto now = editedPatch();
@@ -146,37 +179,97 @@ void Processor::timerCallback() {
 }
 
 // ---- audio thread ----
+void Processor::releasePedals() {
+  std::fill(std::begin(pedal), std::end(pedal), false);
+  for (auto& part : sustained) std::fill(std::begin(part), std::end(part), false);
+}
 void Processor::startPatch(const Patch& p) {
-  playing = p; engine->setPatch(p.data());
-  std::fill(std::begin(sustained), std::end(sustained), false);
+  playing = p;
+  if (!playingMulti) { engine->setPatch(p.data()); releasePedals(); }
+}
+void Processor::applySetup() {
+  if (!stale) return;
+  stale = false;
+  engine->setDrums(bank.drums.data());
+  const bool m = inMulti, changed = m != playingMulti;
+  if (changed) { engine->allOff(); releasePedals(); playingMulti = m; }
+  if (m) for (int i = 0; i < k4::kSections; ++i) {
+    const k4::Section s(multi.data(), i);
+    const auto& p = bank.patches[(size_t) s.single];
+    auto& now = sectionPatch[(size_t) i];
+    if (changed || now != p) { now = p; engine->setPatch(p.data(), i); }
+    engine->setSetup(s.setup(multi.data()), i);
+  }
+  else if (changed) {
+    for (int i = 1; i < k4::kSections; ++i) { k4::PartSetup off; off.on = false; engine->setSetup(off, i); }
+    engine->setSetup({}, 0); engine->setPatch(playing.data());
+  }
 }
 void Processor::updateEffects(const Patch& p) {
-  const int number = effectNumber(p), submix = submixOf(p);
-  const bool shown = pending.load() < 0 && number == shownEffect && submix == shownSubmix;
-  const auto c = shown ? effectControls() : readEffect(bank.effects[(size_t) number], submix);
-  if (c == playingEffect) return;
-  playingEffect = c;
-  effects->set({c.type, c.p1, c.p2, c.p3}, c.pan, c.send1, c.send2);
+  EffectPatch e;
+  if (inMulti) e = multiEffect;
+  else {
+    const int number = effectNumber(p), submix = submixOf(p);
+    if (pending.load() < 0 && number == shownEffect && submix == shownSubmix) { e = effectBase; writeEffect(e, submix, effectControls()); }
+    else e = bank.effects[(size_t) number];
+  }
+  if (std::equal(e.begin(), e.end() - 1, playingEffect.begin())) return;
+  playingEffect = e;
+  setEffect(*effects, e);
 }
-void Processor::noteOff(int n) { if (pedal) sustained[n] = true; else engine->noteOff(n); }
-void Processor::handleMidi(const juce::MidiMessage& m) {
-  if (m.isNoteOn()) { sustained[m.getNoteNumber()] = false; engine->noteOn(m.getNoteNumber(), m.getVelocity()); }
-  else if (m.isNoteOff()) noteOff(m.getNoteNumber());
-  else if (m.isPitchWheel()) engine->bend(m.getPitchWheelValue() >> 7, m.getPitchWheelValue() & 127);
-  else if (m.isChannelPressure()) engine->pressure(m.getChannelPressureValue());
-  else if (m.isProgramChange()) { const int n = m.getProgramChangeNumber() & 63; incoming = bank.patches[(size_t) n]; startPatch(incoming); pending = n; }
-  else if (m.isSysEx()) { Patch p; if (PatchBank::parseSingle(m.getRawData(), m.getRawDataSize(), p)) { incoming = p; startPatch(p); pending = 64; } }
-  else if (m.isController()) {
-    const int v = m.getControllerValue();
-    switch (m.getControllerNumber()) {
-      case 1: engine->wheel(v); break;
-      case 7: engine->volume(v); break;
-      case 64:
-        pedal = v >= 64;
-        if (!pedal) for (int n = 0; n < 128; ++n) if (sustained[n]) { sustained[n] = false; engine->noteOff(n); }
-        break;
-      case 120: case 123: pedal = false; std::fill(std::begin(sustained), std::end(sustained), false); engine->allOff(); break;
-      default: break;
+// A single patch takes every channel but the drums' own. In a multi each section has its channel.
+bool Processor::hears(int part, int channel, bool fromWindow) const {
+  if (playingMulti) return k4::Section(multi.data(), part).hears(channel, fromWindow);
+  return part == 0 && (fromWindow || !bank.haveDrums || channel != (bank.drums[0] & 15));
+}
+void Processor::noteOff(int part, int n) { if (pedal[part]) sustained[part][n] = true; else engine->noteOff(n, part); }
+void Processor::handleMidi(const juce::MidiMessage& m, bool fromWindow) {
+  if (m.isSysEx()) {
+    Patch p;
+    if (!inMulti && PatchBank::parseSingle(m.getRawData(), m.getRawDataSize(), p)) { incoming = p; startPatch(p); pending = 64; }
+    return;
+  }
+  const int channel = m.getChannel() - 1, drumChannel = bank.drums[0] & 15;
+  const bool drums = fromWindow ? keysPlayDrums.load() : bank.haveDrums && channel == drumChannel;
+  if (m.isProgramChange()) {
+    const int n = m.getProgramChangeNumber();
+    if (n >= 64 && bank.haveMultis) {
+      multi = bank.multis[(size_t) n - 64]; multiEffect = bank.effects[(size_t) k4::multiEffect(multi.data())];
+      inMulti = true; stale = true; applySetup(); pendingMulti = n - 64;
+    } else if (inMulti) {                      // like the K4: a new single for the sections on this channel
+      for (int i = 0; i < k4::kSections; ++i) if (hears(i, channel, fromWindow)) { auto& b = multi[sectionStart(i)]; b = (uint8_t) (n & 63); stale = true; }
+      applySetup(); ++revision;
+    } else if (hears(0, channel, fromWindow)) { incoming = bank.patches[(size_t) (n & 63)]; startPatch(incoming); pending = n & 63; }
+    return;
+  }
+  if (drums) {
+    if (m.isNoteOn()) engine->drumOn(m.getNoteNumber(), m.getVelocity());
+    else if (m.isNoteOff()) engine->drumOff(m.getNoteNumber());
+    else if (m.isController() && m.getControllerNumber() == 7) engine->setDrumVolume(m.getControllerValue());
+    if (fromWindow) return;
+  }
+  for (int part = 0; part < k4::kSections; ++part) {
+    if (!hears(part, channel, fromWindow)) continue;
+    const int n = m.isNoteOnOrOff() ? m.getNoteNumber() : 0;
+    if (m.isNoteOn()) {
+      if (playingMulti && !k4::Section(multi.data(), part).plays(n, m.getVelocity())) continue;
+      sustained[part][n] = false; engine->noteOn(n, m.getVelocity(), part);
+    }
+    else if (m.isNoteOff()) noteOff(part, n);
+    else if (m.isPitchWheel()) engine->bend(m.getPitchWheelValue() >> 7, m.getPitchWheelValue() & 127, part);
+    else if (m.isChannelPressure()) engine->pressure(m.getChannelPressureValue(), part);
+    else if (m.isController()) {
+      const int v = m.getControllerValue();
+      switch (m.getControllerNumber()) {
+        case 1: engine->wheel(v, part); break;
+        case 7: engine->volume(v, part); break;
+        case 64:
+          pedal[part] = v >= 64;
+          if (!pedal[part]) for (int k = 0; k < 128; ++k) if (sustained[part][k]) { sustained[part][k] = false; engine->noteOff(k, part); }
+          break;
+        case 120: case 123: pedal[part] = false; std::fill(std::begin(sustained[part]), std::end(sustained[part]), false); engine->allOff(part); break;
+        default: break;
+      }
     }
   }
 }
@@ -184,15 +277,18 @@ void Processor::processBlock(juce::AudioBuffer<float>& audio, juce::MidiBuffer& 
   const juce::ScopedNoDenormals noDenormals;
   const int n = audio.getNumSamples();
   audio.clear();
-  keyboard.processNextMidiBuffer(midi, 0, n, true);
+  juce::MidiBuffer window;                     // notes from the window's keys stay apart: multis can treat them differently
+  keyboard.processNextMidiBuffer(window, 0, n, true);
+  for (const auto e : midi) keyboard.processNextMidiEvent(e.getMessage());
   const juce::SpinLock::ScopedTryLockType sl(lock);
   if (!sl.isLocked() || !engine || n == 0) return;
 
   if (pending.load() < 0) {                    // follow the controls
     Patch p = base;
     for (size_t i = 0; i < fxFirst; ++i) fields()[i].set(p, fieldValue(i));
-    if (!std::equal(p.begin() + 10, p.end() - 1, playing.begin() + 10)) { playing = p; engine->editPatch(p.data()); }
+    if (!std::equal(p.begin() + 10, p.end() - 1, playing.begin() + 10)) { playing = p; if (!playingMulti) engine->editPatch(p.data()); }
   } else if (incoming != playing) startPatch(incoming);
+  applySetup();
   updateEffects(playing);
 
   const float target = juce::Decibels::decibelsToGain(gain->load(), -40.0f), step = (target - lastGain) / (float) n;
@@ -202,17 +298,19 @@ void Processor::processBlock(juce::AudioBuffer<float>& audio, juce::MidiBuffer& 
   int pos = 0;
   auto renderTo = [&](int end) {
     for (; pos < end; ++pos) {
-      const double x = engine->render();
-      dc += (x - dc) * dcRate;
+      engine->render();
+      double bus[8];
+      for (int i = 0; i < 8; ++i) { const double x = engine->chips.bus[i]; dc[i] += (x - dc[i]) * dcRate; bus[i] = x - dc[i]; }
       lastGain += step;
       double l, r;
-      effects->process(x - dc, l, r);
+      effects->process(bus, l, r);
       const double g = 0.35 * lastGain;
       if (right) { left[pos] = (float) (l * g); right[pos] = (float) (r * g); }
       else left[pos] = (float) ((l + r) * 0.5 * g);
     }
   };
-  for (const auto e : midi) { renderTo(juce::jlimit(0, n, e.samplePosition)); handleMidi(e.getMessage()); updateEffects(playing); }
+  for (const auto e : window) handleMidi(e.getMessage(), true);
+  for (const auto e : midi) { renderTo(juce::jlimit(0, n, e.samplePosition)); handleMidi(e.getMessage(), false); updateEffects(playing); }
   renderTo(n);
   lastGain = target;
 }
@@ -224,6 +322,10 @@ void Processor::getStateInformation(juce::MemoryBlock& out) {
   const auto effect = editedEffect();
   xml->setAttribute("version", 1);
   xml->setAttribute("program", current);
+  xml->setAttribute("multiMode", multiMode());
+  xml->setAttribute("multiProgram", currentMulti);
+  xml->setAttribute("multi", juce::Base64::toBase64(multi.data(), multi.size()));
+  xml->setAttribute("multiEffect", juce::Base64::toBase64(multiEffect.data(), multiEffect.size()));
   xml->setAttribute("output", (double) gain->load());
   xml->setAttribute("patch", juce::Base64::toBase64(all.data(), all.size()));
   xml->setAttribute("effect", juce::Base64::toBase64(effect.data(), effect.size()));
@@ -247,6 +349,15 @@ void Processor::setStateInformation(const void* data, int size) {
   EffectPatch e = bank.effects[(size_t) effectNumber(p)];
   if (fx.getSize() == e.size()) std::memcpy(e.data(), fx.getData(), e.size());
   showPatch(p, &e);
+  const auto m = decode("multi"), me = decode("multiEffect");      // missing in projects saved before version 0.3
+  { const juce::SpinLock::ScopedLockType sl(lock);
+    currentMulti = juce::jlimit(0, 63, xml->getIntAttribute("multiProgram"));
+    multi = bank.multis[(size_t) currentMulti];
+    if (m.getSize() == multi.size()) std::memcpy(multi.data(), m.getData(), multi.size());
+    multiEffect = bank.effects[(size_t) k4::multiEffect(multi.data())];
+    if (me.getSize() == multiEffect.size()) std::memcpy(multiEffect.data(), me.getData(), multiEffect.size());
+    inMulti = xml->getBoolAttribute("multiMode"); stale = true; }
+  ++revision;
 }
 juce::AudioProcessorEditor* Processor::createEditor() { return new Editor(*this); }
 }  // namespace k4plug

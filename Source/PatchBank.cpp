@@ -2,7 +2,7 @@
 
 namespace k4plug {
 // SysEx layout: F0 40 channel function 00 04 kind number data F7
-constexpr int kHeader = 8, kSingles = 64 * kPatchBytes, kEffects = 32 * kEffectBytes, kMultisAndDrums = 64 * 77 + 682;
+constexpr int kHeader = 8;
 enum { oneBlock = 0x20, manyBlocks = 0x21, everything = 0x22 };
 
 static bool isK4(const uint8_t* d, int n) { return n > kHeader && d[0] == 0xf0 && d[1] == 0x40 && d[4] == 0 && d[5] == 4; }
@@ -16,22 +16,41 @@ bool PatchBank::parseSingle(const uint8_t* d, int n, Patch& out) {
 void PatchBank::message(const uint8_t* d, int n, Found& found) {
   if (!isK4(d, n)) return;
   const auto* data = d + kHeader;
-  auto takeSingles = [&](const uint8_t* p) { for (auto& x : patches) { std::copy_n(p, kPatchBytes, x.begin()); p += kPatchBytes; } found.singles += 64; };
-  auto takeEffects = [&](const uint8_t* p) { for (auto& x : effects) { std::copy_n(p, kEffectBytes, x.begin()); p += kEffectBytes; } found.effects += 32; };
+  const int size = n - kHeader - (d[n - 1] == 0xf7 ? 1 : 0), number = d[7];
+  const bool effectSide = isEffectKind(d);
+  // Takes consecutive patches and returns how many bytes that used, or 0 if there are not enough.
+  auto take = [size](auto& list, const uint8_t* p, int offset, int& count) {
+    const int each = (int) list[0].size(), all = each * (int) list.size();
+    if (size < offset + all) return 0;
+    for (auto& x : list) { std::copy_n(p + offset, each, x.begin()); offset += each; }
+    count += (int) list.size();
+    return all;
+  };
+  auto takeDrums = [&](int offset) {
+    if (size < offset + kDrumBytes) return;
+    std::copy_n(data + offset, kDrumBytes, drums.begin()); haveDrums = true; found.drums = 1;
+  };
   Patch p;
-  if (parseSingle(d, n, p)) { patches[d[7]] = p; ++found.singles; }
-  else if (d[3] == oneBlock && isEffectKind(d) && d[7] < 32 && n >= kHeader + kEffectBytes) { std::copy_n(data, kEffectBytes, effects[d[7]].begin()); ++found.effects; }
-  else if (d[3] == manyBlocks && !isEffectKind(d) && d[7] == 0 && n >= kHeader + kSingles) takeSingles(data);
-  else if (d[3] == manyBlocks && isEffectKind(d) && d[7] == 0 && n >= kHeader + kEffects) takeEffects(data);
-  else if (d[3] == everything && n >= kHeader + kSingles) {
-    takeSingles(data);
+  if (d[3] == oneBlock) {
+    if (parseSingle(d, n, p)) { patches[(size_t) number] = p; ++found.singles; }
+    else if (!effectSide && number >= 64 && number < 128 && size >= k4::kMultiBytes) { std::copy_n(data, k4::kMultiBytes, multis[(size_t) number - 64].begin()); haveMultis = true; ++found.multis; }
+    else if (effectSide && number < 32 && size >= kEffectBytes) { std::copy_n(data, kEffectBytes, effects[(size_t) number].begin()); ++found.effects; }
+    else if (effectSide && number == 32) takeDrums(0);
+  } else if (d[3] == manyBlocks) {
+    if (!effectSide && number == 0) take(patches, data, 0, found.singles);
+    else if (!effectSide && number == 64) haveMultis |= take(multis, data, 0, found.multis) > 0;
+    else if (effectSide && number == 0) take(effects, data, 0, found.effects);
+  } else if (d[3] == everything) {
+    int at = take(patches, data, 0, found.singles);
+    if (at == 0) return;
+    const int m = take(multis, data, at, found.multis);
+    if (m == 0) return;
+    haveMultis = true; at += m;
+    takeDrums(at); at += kDrumBytes;
     // An incomplete dump can cut the last effect short; its checksum tells.
-    if (n >= kHeader + kSingles + kMultisAndDrums) multisAndDrums.assign(data + kSingles, data + kSingles + kMultisAndDrums);
-    for (size_t i = 0; i < 32; ++i) {
-      const int from = kHeader + kSingles + kMultisAndDrums + (int) i * kEffectBytes;
-      if (n < from + kEffectBytes) break;
+    for (size_t i = 0; i < 32 && size >= at + kEffectBytes; ++i, at += kEffectBytes) {
       EffectPatch e, good;
-      std::copy_n(d + from, kEffectBytes, e.begin());
+      std::copy_n(data + at, kEffectBytes, e.begin());
       good = e; updateChecksum(good);
       if (e == good) { effects[i] = e; ++found.effects; }
     }
@@ -60,14 +79,19 @@ PatchBank::Found PatchBank::load(const juce::File& f) {
 }
 juce::MemoryBlock PatchBank::toSysEx() const {
   juce::MemoryBlock mb;
-  auto begin = [&](uint8_t function, uint8_t kind) { const uint8_t head[] = {0xf0, 0x40, 0x00, function, 0x00, 0x04, kind, 0x00}; mb.append(head, sizeof head); };
+  auto begin = [&](uint8_t function, uint8_t kind, uint8_t number) { const uint8_t head[] = {0xf0, 0x40, 0x00, function, 0x00, 0x04, kind, number}; mb.append(head, sizeof head); };
   auto end = [&] { const uint8_t f7 = 0xf7; mb.append(&f7, 1); };
   auto put = [&](auto list) { for (auto& p : list) { updateChecksum(p); mb.append(p.data(), p.size()); } };
-  const bool full = (int) multisAndDrums.size() == kMultisAndDrums;
-  begin(full ? everything : manyBlocks, 0);
-  put(patches);
-  if (full) mb.append(multisAndDrums.data(), multisAndDrums.size());
-  else { end(); begin(manyBlocks, 1); }
+  auto putDrums = [&] { auto d = drums; updateDrumChecksums(d); mb.append(d.data(), d.size()); };
+  const bool full = haveMultis && haveDrums;
+  begin(full ? everything : manyBlocks, 0, 0); put(patches);
+  if (full) { put(multis); putDrums(); }
+  else {
+    end();
+    if (haveMultis) { begin(manyBlocks, 0, 64); put(multis); end(); }
+    if (haveDrums) { begin(oneBlock, 1, 32); putDrums(); end(); }
+    begin(manyBlocks, 1, 0);
+  }
   put(effects);
   end();
   return mb;

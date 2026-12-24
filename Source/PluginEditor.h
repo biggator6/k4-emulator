@@ -18,6 +18,44 @@ class Cell : public juce::Slider {
   juce::AudioProcessorValueTreeState::SliderAttachment attachment;
 };
 
+// The same kind of bar for settings that are not host parameters.
+class Bar : public juce::Slider {
+ public:
+  Bar(const Field&, std::function<int()> read, std::function<void(int)> write, std::function<juce::String(int)> show = {});
+  void refresh();
+  const Field& field;
+ private:
+  std::function<int()> read;
+};
+
+// The eight sections of a multi, and its effect with all eight submixes.
+class MultiPage : public juce::Component {
+ public:
+  explicit MultiPage(Processor&);
+  void resized() override;
+  void paint(juce::Graphics&) override;
+  void refresh();
+ private:
+  Processor& proc;
+  std::vector<std::unique_ptr<Bar>> common, sections, effect, lanes;
+  int effectType = -1, effectShown = -1;
+};
+
+// The drum section: common settings and the two sources of the selected key.
+class DrumPage : public juce::Component {
+ public:
+  explicit DrumPage(Processor&);
+  void resized() override;
+  void paint(juce::Graphics&) override;
+  void refresh();
+  void setKey(int);
+  int key() const { return selected; }
+ private:
+  Processor& proc;
+  std::vector<std::unique_ptr<Bar>> common, keyBars;
+  int selected = 0;
+};
+
 class Panel : public juce::Component, private juce::ListBoxModel, private juce::Timer {
  public:
   explicit Panel(Processor&);
@@ -27,7 +65,9 @@ class Panel : public juce::Component, private juce::ListBoxModel, private juce::
   static constexpr int width = 1220, height = 720;
 
  private:
-  int getNumRows() override { return 64; }
+  enum Page { singles, multis, drums };
+  void showPage(Page);
+  int getNumRows() override { return page == drums ? k4::Engine::kDrums : 64; }
   void paintListBoxItem(int, juce::Graphics&, int, int, bool) override;
   void selectedRowsChanged(int) override;
   void timerCallback() override;
@@ -39,6 +79,10 @@ class Panel : public juce::Component, private juce::ListBoxModel, private juce::
   Look look;
   juce::ListBox list{"Patches", this};
   std::vector<std::unique_ptr<Cell>> cells;
+  MultiPage multiPage;
+  DrumPage drumPage;
+  Page page = singles;
+  juce::TextButton singleTab{"Singles"}, multiTab{"Multis"}, drumTab{"Drums"};
   juce::TextButton romButton{"ROM folder..."}, loadButton{"Load patches..."}, saveButton{"Save bank..."}, storeButton{"Store"}, revertButton{"Revert"};
   juce::Label nameLabel, status, slot;
   juce::Slider output;

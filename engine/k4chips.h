@@ -22,6 +22,7 @@ class Chips {
  public:
   uint16_t osc[32][12]{};         // registers 0..6 and 8, 10, 11 of each wave channel
   uint16_t flt[16][8]{};          // registers of each filter
+  double bus[8]{};                // what the last render() sent to each submix
   ChipTuning tune;
   Chips(const WaveRoms& w, double sampleRate) : rom(&w), fs(sampleRate) { retune(); }
   void retune() {
@@ -46,13 +47,14 @@ class Chips {
       in[(c >> 4) * 8 + (r[0] >> 12 & 7)] += s;
     }
     double out[16], mix = 0;
+    std::fill(std::begin(bus), std::end(bus), 0.0);
     for (int f = 0; f < 16; f++) {
       uint16_t m = flt[f][4];
       double x = in[f];
       if (m & 0x100) x += out[(f & 8) | (m >> 4 & 7)];                   // second filter in series
       if (x == 0 && f_[f].quiet()) { out[f] = 0; if (f_[f].stage) filterEnv(f); f_[f].sleep(); continue; }  // nothing sounding: save the work
       out[f] = runFlt(f, x);
-      if (!(m & 8)) mix += out[f];
+      if (!(m & 8)) { mix += out[f]; bus[m & 7] += out[f]; }
     }
     return mix;
   }

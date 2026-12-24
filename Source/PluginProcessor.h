@@ -16,19 +16,32 @@ class Processor : public juce::AudioProcessor, private juce::Timer {
   juce::String romMessage() const { return romText; }
   void setRomFolder(const juce::File&);
   juce::File romFolder() const;
-  int program() const { return current; }
+  bool multiMode() const { return inMulti.load(); }
+  int program() const { return current; }      // the selected single, 0-63
+  int multiProgram() const { return currentMulti; }
   void loadProgram(int);                       // also discards unsaved edits
-  void storeProgram();                         // writes the patch and its effect into the bank
-  juce::String name() const { return patchName(base); }
+  void loadMulti(int);                         // the same for multis
+  void storeProgram();                         // writes the patch or multi, and its effect, into the bank
+  juce::String name() const { return multiMode() ? patchName(multi.data()) : patchName(base); }
   void setName(const juce::String&);
   juce::String slotPatchName(int i) const { return patchName(bank.patches[(size_t) i]); }
+  juce::String slotMultiName(int i) const { return patchName(bank.multis[(size_t) i].data()); }
   PatchBank::Found loadPatches(const juce::File&);
   bool savePatches(const juce::File&) const;
   Patch editedPatch() const;
   EffectPatch editedEffect() const;
   int fieldValue(size_t i) const { return juce::roundToInt(raw[i]->load()); }
+  // The multi being edited, its effect, and the drums. Offsets are byte positions, fields come from the lists in Fields.h.
+  int multiValue(const Field& f, size_t offset) const { return f.get(multi.data() + offset); }
+  int multiEffectValue(const Field& f, size_t offset) const { return f.get(multiEffect.data() + offset); }
+  int drumValue(const Field& f, size_t offset) const { return f.get(bank.drums.data() + offset); }
+  void setMultiValue(const Field&, size_t offset, int value);
+  void setMultiEffectValue(const Field&, size_t offset, int value);
+  void setDrumValue(const Field&, size_t offset, int value);
+  const PatchBank& memory() const { return bank; }
   juce::AudioProcessorValueTreeState state;
-  juce::MidiKeyboardState keyboard;
+  juce::MidiKeyboardState keyboard;            // the keys in the window
+  std::atomic<bool> keysPlayDrums{false};
   std::atomic<int> revision{0};                // changes when the bank, program or name does
 
   // ---- AudioProcessor ----
@@ -59,9 +72,13 @@ class Processor : public juce::AudioProcessor, private juce::Timer {
   void showEffect(const EffectPatch&, int number, int submix);
   EffectControls effectControls() const;
   void updateEffects(const Patch&);            // audio thread
-  void handleMidi(const juce::MidiMessage&);
-  void noteOff(int note);
+  template <size_t N> void edit(std::array<uint8_t, N>& data, const Field&, size_t offset, int value);
+  void handleMidi(const juce::MidiMessage&, bool fromWindow);
+  bool hears(int part, int channel, bool fromWindow) const;
+  void noteOff(int part, int note);
+  void releasePedals();
   void startPatch(const Patch&);
+  void applySetup();                           // brings the engine in line with the mode, multi and drums
   static juce::PropertiesFile::Options settingsOptions();
 
   std::vector<std::atomic<float>*> raw;
@@ -69,8 +86,11 @@ class Processor : public juce::AudioProcessor, private juce::Timer {
   PatchBank bank;
   Patch base = initPatch();                    // name and unused bits of the patch being edited
   EffectPatch effectBase = initEffect();       // the effect being edited
+  MultiPatch multi = initMulti();              // the multi being edited, and its effect
+  EffectPatch multiEffect = initEffect();
+  std::atomic<bool> inMulti{false};
   std::atomic<int> shownEffect{0}, shownSubmix{0};
-  int current = 0;
+  int current = 0, currentMulti = 0;
   const size_t fxFirst = fields().size() - 7;  // the effect controls come last in the list
   std::shared_ptr<const RomSet> roms;
   juce::String romText;
@@ -78,11 +98,14 @@ class Processor : public juce::AudioProcessor, private juce::Timer {
   juce::SpinLock lock;                         // guards everything below, plus bank and base, against the audio thread
   std::unique_ptr<k4::Engine> engine;
   std::unique_ptr<k4::EffectUnit> effects;
-  EffectControls playingEffect;
+  EffectPatch playingEffect{};
+  bool playingMulti = false, stale = true;     // stale: applySetup() has work to do
+  std::array<Patch, k4::kSections> sectionPatch{};
   Patch playing{}, incoming{};                 // incoming: a patch chosen by MIDI, waiting for the controls to follow
   std::atomic<int> pending{-1};                // its slot, or 64 for a patch received as SysEx
-  bool pedal = false, sustained[128]{};
-  double dc = 0;
+  std::atomic<int> pendingMulti{-1};           // a multi chosen by MIDI, waiting for the window to follow
+  bool pedal[k4::kSections]{}, sustained[k4::kSections][128]{};
+  double dc[8]{};
   float lastGain = 0;
 };
 }  // namespace k4plug

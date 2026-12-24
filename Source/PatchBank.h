@@ -1,4 +1,4 @@
-// The K4's single and effect patches, read from and written to K4 SysEx (.syx, or SysEx inside a .mid file).
+// The K4's memory: single, multi, effect and drum patches, read from and written to K4 SysEx (.syx, or SysEx inside a .mid file).
 #pragma once
 #include "Fields.h"
 
@@ -6,12 +6,14 @@ namespace k4plug {
 struct PatchBank {
   std::array<Patch, 64> patches;
   std::array<EffectPatch, 32> effects;
-  std::vector<uint8_t> multisAndDrums;                                  // kept as loaded, so that saving does not lose them
-  PatchBank() { patches.fill(initPatch()); effects.fill(initEffect()); }
-  struct Found { int singles = 0, effects = 0; };
+  std::array<MultiPatch, 64> multis;
+  DrumPatch drums = initDrums();
+  bool haveMultis = false, haveDrums = false;                           // loaded or edited; otherwise they are left out of a saved bank
+  PatchBank() { patches.fill(initPatch()); effects.fill(initEffect()); multis.fill(initMulti()); }
+  struct Found { int singles = 0, effects = 0, multis = 0, drums = 0; int total() const { return singles + effects + multis + drums; } };
   Found load(const juce::File&);
   Found loadBytes(const juce::MemoryBlock&);
-  juce::MemoryBlock toSysEx() const;                                    // a full K4 dump if multis and drums are known, else two block dumps
+  juce::MemoryBlock toSysEx() const;                                    // a full K4 dump if everything is known, else separate block dumps
   static bool parseSingle(const uint8_t* data, int size, Patch& out);   // one complete F0..F7 single dump
  private:
   void message(const uint8_t* d, int n, Found&);

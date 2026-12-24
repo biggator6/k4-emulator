@@ -1,25 +1,25 @@
 #include "Fields.h"
 
 namespace k4plug {
-int Field::get(const Patch& p) const {
+int Field::get(const uint8_t* p) const {
   int v = p[(size_t) byte] >> shift & ((1 << bits) - 1);
   if (highBitByte >= 0) v |= (p[(size_t) highBitByte] & 1) << bits;
   return juce::jlimit(low, high, v);
 }
-void Field::set(Patch& p, int v) const {
+void Field::set(uint8_t* p, int v) const {
   v = juce::jlimit(low, high, v);
   const int mask = ((1 << bits) - 1) << shift;
   auto& b = p[(size_t) byte];
   b = (uint8_t) ((b & ~mask) | (v << shift & mask));
   if (highBitByte >= 0) { auto& h = p[(size_t) highBitByte]; h = (uint8_t) ((h & ~1) | (v >> bits & 1)); }
 }
-static juce::String noteName(int n) {
+juce::String noteName(int n) {
   static const char* names[] = {"C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"};
   return names[n % 12] + juce::String(n / 12 - 1);
 }
 juce::String Field::text(int v) const {
   if (choices.size() > 0) return choices[juce::jlimit(0, choices.size() - 1, v - low)];
-  if (label == "Fixed key") return noteName(v);            // C-1 to G8, as the K4 shows it
+  if (isNote) return noteName(v);            // C-1 to G8, as the K4 shows it
   const int shown = v + offset;
   return (offset < 0 && shown > 0 ? "+" : "") + juce::String(shown);
 }
@@ -78,7 +78,7 @@ static std::vector<Field> build() {
     num(g, id("Coarse"), "Coarse", 42 + i, 0, 48, -24); f.back().bits = 6;
     pm(g, id("Fine"), "Fine", 50 + i);
     pick(g, id("Track"), "Key track", 42 + i, 6, 1, onOff);
-    num(g, id("Fixed"), "Fixed key", 46 + i, 0, 127);
+    num(g, id("Fixed"), "Fixed key", 46 + i, 0, 127); f.back().isNote = true;
     num(g, id("Delay"), "Delay", 30 + i);
     num(g, id("Attack"), "Attack", 62 + i);
     num(g, id("Decay"), "Decay", 66 + i);
@@ -127,13 +127,79 @@ static std::vector<Field> build() {
 }
 const std::vector<Field>& fields() { static const auto f = build(); return f; }
 
-juce::String patchName(const Patch& p) {
+juce::String patchName(const uint8_t* p) {
   juce::String s;
   for (size_t i = 0; i < 10; ++i) s += (juce::juce_wchar) (p[i] >= 32 && p[i] < 127 ? p[i] : ' ');
   return s.trimEnd();
 }
-void setPatchName(Patch& p, const juce::String& n) {
+void setPatchName(uint8_t* p, const juce::String& n) {
   for (int i = 0; i < 10; ++i) { const auto c = i < n.length() ? n[i] : ' '; p[(size_t) i] = (uint8_t) (c >= 32 && c < 127 ? c : ' '); }
+}
+const std::vector<Field>& multiFields() {
+  static const std::vector<Field> f{{"volume", "Volume", "multi", 10, 0, 7, 0, 100, 0, {}}, {"effect", "Effect", "multi", 11, 0, 5, 0, 31, 1, {}}};
+  return f;
+}
+const std::vector<Field>& sectionFields() {
+  static const std::vector<Field> f{
+      {"single", "Single", "section", 0, 0, 6, 0, 63, 0, {}},
+      {"mute", "Mute", "section", 3, 6, 1, 0, 1, 0, {"Off", "On"}},
+      {"level", "Level", "section", 5, 0, 7, 0, 100, 0, {}},
+      {"submix", "Submix", "section", 4, 0, 3, 0, 7, 0, {"A", "B", "C", "D", "E", "F", "G", "H"}},
+      {"channel", "MIDI channel", "section", 3, 0, 4, 0, 15, 1, {}},
+      {"source", "Played by", "section", 4, 3, 2, 0, 2, 0, {"Window keys", "MIDI", "Both"}},
+      {"low", "Zone low", "section", 1, 0, 7, 0, 127, 0, {}, -1, true},
+      {"high", "Zone high", "section", 2, 0, 7, 0, 127, 0, {}, -1, true},
+      {"velocity", "Velocity", "section", 3, 4, 2, 0, 2, 0, {"Soft", "Loud", "All"}},
+      {"transpose", "Transpose", "section", 6, 0, 6, 0, 48, -24, {}},
+      {"tune", "Tune", "section", 7, 0, 7, 0, 100, -50, {}}};
+  return f;
+}
+const std::vector<Field>& drumFields() {
+  static const std::vector<Field> f{{"channel", "MIDI channel", "drums", 0, 0, 4, 0, 15, 1, {}}, {"volume", "Volume", "drums", 1, 0, 7, 0, 100, 0, {}},
+                                    {"velocity", "Level < velocity", "drums", 2, 0, 7, 0, 100, -50, {}}};
+  return f;
+}
+const std::vector<Field>& drumKeyFields() {
+  static const auto f = [] {
+    std::vector<Field> v{{"submix", "Submix", "key", 0, 4, 3, 0, 7, 0, {"A", "B", "C", "D", "E", "F", "G", "H"}}};
+    for (int s = 0; s < 2; ++s) {
+      const auto g = juce::String(s + 1);
+      v.push_back({"wave" + g, "Wave", g, 2 + s, 0, 7, 0, 255, 1, {}, s});
+      v.push_back({"level" + g, "Level", g, 8 + s, 0, 7, 0, 100, 0, {}});
+      v.push_back({"tune" + g, "Tune", g, 6 + s, 0, 7, 0, 100, -50, {}});
+      v.push_back({"decay" + g, "Decay", g, 4 + s, 0, 7, 0, 100, 0, {}});
+    }
+    return v;
+  }();
+  return f;
+}
+static std::vector<Field> effectPart(size_t from, size_t count, int shift) {
+  std::vector<Field> v;
+  for (size_t i = 0; i < count; ++i) { v.push_back(fields()[fields().size() - 7 + from + i]); v.back().byte -= shift; }
+  return v;
+}
+const std::vector<Field>& effectFields() { static const auto f = effectPart(0, 4, 0); return f; }
+const std::vector<Field>& laneFields() { static const auto f = effectPart(4, 3, 10); return f; }
+
+MultiPatch initMulti() {
+  MultiPatch m{};
+  setPatchName(m.data(), "Init"); m[10] = 100;
+  for (int i = 0; i < k4::kSections; ++i) {
+    const uint8_t s[8] = {0, 0, 127, (uint8_t) (0x20 | i | (i ? 0x40 : 0)), 0x10, 100, 24, 50};   // section 1 on channel 1, the rest muted on 2-8
+    std::copy_n(s, 8, m.begin() + sectionStart(i));
+  }
+  updateChecksum(m);
+  return m;
+}
+DrumPatch initDrums() {
+  DrumPatch d{};
+  d[0] = 9; d[1] = 100; d[2] = 80;
+  for (int k = 0; k < k4::Engine::kDrums; ++k) { const uint8_t s[10] = {0x70, 0, 0, 0, 40, 40, 50, 50, 0, 0}; std::copy_n(s, 10, d.begin() + drumKeyStart(k)); }
+  updateDrumChecksums(d);
+  return d;
+}
+void updateDrumChecksums(DrumPatch& d) {
+  for (size_t i = 0; i < d.size(); i += 11) { int c = 0xa5; for (size_t j = 0; j < 10; ++j) c += d[i + j]; d[i + 10] = (uint8_t) (c & 127); }
 }
 Patch initPatch() {
   Patch p{};

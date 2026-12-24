@@ -150,29 +150,34 @@ class EffectUnit {
     in.setup(hostRate / EffectChip::kRate); out.setup(EffectChip::kRate / hostRate, 2);
     glide = 1 / (0.01 * hostRate); fadeStep = 1 / (0.08 * hostRate);
   }
-  void set(const EffectSettings& s, int pan, int send1, int send2) {       // pan 0-14 with 7 in the middle, sends 0-100
+  // lanes: pan (0-14, 7 in the middle), send 1 and send 2 (0-100) for each of the eight submixes
+  void set(const EffectSettings& s, const uint8_t* lanes) {
     if (!(s == current) || !started) { if (s.type != current.type || !started) fade = 0; chip.load(s); current = s; }
-    const double angle = std::clamp(pan, 0, 14) / 14.0 * 1.5707963267949;
-    goal[0] = std::cos(angle) * 1.4142135623731; goal[1] = std::sin(angle) * 1.4142135623731;
-    goal[2] = chip.sendGain(send1); goal[3] = chip.sendGain(send2);
-    if (!started) std::copy(std::begin(goal), std::end(goal), std::begin(gain));
+    for (int i = 0; i < 8; i++) {
+      auto& g = goal[i];
+      const double angle = std::min<int>(lanes[3 * i], 14) / 14.0 * 1.5707963267949;
+      g[0] = std::cos(angle) * 1.4142135623731; g[1] = std::sin(angle) * 1.4142135623731;
+      g[2] = chip.sendGain(std::min<int>(lanes[3 * i + 1], 100)); g[3] = chip.sendGain(std::min<int>(lanes[3 * i + 2], 100));
+      if (!started) std::copy(std::begin(g), std::end(g), std::begin(gain[i]));
+    }
     started = true;
   }
-  void process(double x, double& left, double& right) {
-    for (int i = 0; i < 4; i++) gain[i] += (goal[i] - gain[i]) * glide;
-    in.push(x * gain[2] * chipHeadroom, x * gain[3] * chipHeadroom);
+  void process(const double* bus, double& left, double& right) {           // one sample of each submix
+    double sum[4]{};
+    for (int i = 0; i < 8; i++) for (int j = 0; j < 4; j++) { gain[i][j] += (goal[i][j] - gain[i][j]) * glide; sum[j] += bus[i] * gain[i][j]; }
+    in.push(sum[2] * chipHeadroom, sum[3] * chipHeadroom);
     while (in.ready()) { double a, b, l, r; in.pull(a, b); chip.process(a, b, l, r); out.push(l, r); }
     double l = 0, r = 0;
     out.pull(l, r);
     fade = std::min(1.0, fade + fadeStep);
     const double wet = fade * returnLevel / chipHeadroom;
-    left = x * gain[0] + l * wet; right = x * gain[1] + r * wet;
+    left = sum[0] + l * wet; right = sum[1] + r * wet;
   }
  private:
   EffectChip chip;
   Resampler in, out;
 
   EffectSettings current; bool started = false;
-  double gain[4]{}, goal[4]{}, glide = 0.01, fadeStep = 0.001, fade = 0;
+  double gain[8][4]{}, goal[8][4]{}, glide = 0.01, fadeStep = 0.001, fade = 0;
 };
 }  // namespace k4
