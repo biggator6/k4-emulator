@@ -45,7 +45,7 @@ class Panel : public juce::Component, private juce::ListBoxModel, private juce::
   juce::AudioProcessorValueTreeState::SliderAttachment outputAttachment;
   juce::MidiKeyboardComponent keys;
   std::unique_ptr<juce::FileChooser> chooser;
-  int seen = -1, sayTicks = 0;
+  int seen = -1, sayTicks = 0, effectType = 0, effectShown = 0;
 };
 
 class Editor : public juce::AudioProcessorEditor {

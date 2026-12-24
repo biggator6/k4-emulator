@@ -5,16 +5,19 @@ namespace {
 const juce::Colour back{0xff1d2023}, panelBack{0xff282c30}, cellBack{0xff181a1d}, bar{0xff2f6f8f}, text{0xffe6e8ea}, dim{0xffa3abb2}, accent{0xff6cc3e8};
 constexpr int rowH = 23, top = 56, listW = 176, keysH = 64, gap = 10;
 struct Column { int x, w; };
-int groupColumn(const juce::String& g) { return g == "common" ? 0 : g[0] == 's' ? g[1] - '0' : g[1] - '0' + 4; }
+int groupColumn(const juce::String& g) { return g == "common" ? 0 : g == "fx" ? 7 : g[0] == 's' ? g[1] - '0' : g[1] - '0' + 4; }
 // Label column and value column positions for the three blocks.
 constexpr int commonX = listW + 2 * gap, commonLabel = 112, commonW = 206;
 constexpr int sourceX = commonX + commonW + gap, sourceLabel = 112, sourceCell = 88, sourceW = sourceLabel + 4 * sourceCell + 6;
 constexpr int filterX = sourceX + sourceW + gap, filterLabel = 122;
 constexpr int filterW = Panel::width - gap - filterX, filterCell = (filterW - filterLabel - 6) / 2;
+constexpr int effectTop = 16;                   // the effect block starts this many rows down, under the filters
 juce::Rectangle<int> cellArea(int column, int row) {
+  if (column == 7) row += effectTop + 1;
   const int y = top + 24 + row * rowH;
   if (column == 0) return {commonX + commonLabel, y, commonW - commonLabel - 6, rowH - 2};
   if (column <= 4) return {sourceX + sourceLabel + (column - 1) * sourceCell, y, sourceCell - 3, rowH - 2};
+  if (column == 7) return {filterX + filterLabel, y, 2 * filterCell - 3, rowH - 2};
   return {filterX + filterLabel + (column - 5) * filterCell, y, filterCell - 3, rowH - 2};
 }
 }  // namespace
@@ -60,7 +63,7 @@ Panel::Panel(Processor& p) : proc(p), outputAttachment(p.state, "output", output
   addAndMakeVisible(list); list.setRowHeight(20);
   for (auto& f : fields()) { cells.push_back(std::make_unique<Cell>(p, f)); addAndMakeVisible(*cells.back()); }
   for (auto* b : {&romButton, &loadButton, &saveButton, &storeButton, &revertButton}) addAndMakeVisible(b);
-  storeButton.setTooltip("Keep the changes in this patch slot"); revertButton.setTooltip("Go back to the stored patch");
+  storeButton.setTooltip("Keep the changes to this patch and its effect. Other patches that use the same effect change too."); revertButton.setTooltip("Go back to the stored patch");
   addAndMakeVisible(slot); slot.setFont(juce::FontOptions(20.0f)); slot.setColour(juce::Label::textColourId, accent);
   addAndMakeVisible(nameLabel); nameLabel.setFont(juce::FontOptions(20.0f)); nameLabel.setEditable(true); nameLabel.setTooltip("Click to rename");
   nameLabel.onTextChange = [this] { proc.setName(nameLabel.getText()); };
@@ -74,12 +77,13 @@ Panel::Panel(Processor& p) : proc(p), outputAttachment(p.state, "output", output
   };
   loadButton.onClick = [this] {
     choose("Load K4 patches", "*.syx;*.mid;*.midi", juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles, [this](const juce::File& f) {
-      const int n = proc.loadPatches(f);
-      say(n ? "Loaded " + juce::String(n) + (n == 1 ? " patch" : " patches") : "No K4 single patches found in that file");
+      const auto n = proc.loadPatches(f);
+      say(n.singles + n.effects ? "Loaded " + juce::String(n.singles) + (n.singles == 1 ? " patch, " : " patches, ") + juce::String(n.effects) + (n.effects == 1 ? " effect" : " effects")
+                                : "No K4 patches found in that file");
     });
   };
   saveButton.onClick = [this] {
-    choose("Save the 64 patches as SysEx", "*.syx", juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::canSelectFiles | juce::FileBrowserComponent::warnAboutOverwriting,
+    choose("Save all patches and effects as SysEx", "*.syx", juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::canSelectFiles | juce::FileBrowserComponent::warnAboutOverwriting,
            [this](const juce::File& f) { const auto file = f.withFileExtension("syx"); say(proc.savePatches(file) ? "Saved " + file.getFileName() : "Could not write that file"); });
   };
   storeButton.onClick = [this] { proc.storeProgram(); say("Stored in " + slotName(proc.program())); };
@@ -119,11 +123,17 @@ void Panel::refresh() {
   if (sayTicks == 0) status.setText(proc.romMessage(), juce::dontSendNotification);
   status.setColour(juce::Label::textColourId, proc.romsLoaded() ? dim : juce::Colour(0xffffb454));
   // Grey out what the current source mode does not use.
-  int mode = 0;
-  for (auto& c : cells) if (c->field.id == "sourceMode") mode = (int) c->getValue();
+  int mode = 0, type = 0, number = 0;
+  for (auto& c : cells) {
+    if (c->field.id == "sourceMode") mode = (int) c->getValue();
+    if (c->field.id == "fxType") type = (int) c->getValue();
+    if (c->field.id == "effect") number = (int) c->getValue();
+  }
+  if (type != effectType || number != effectShown) { effectType = type; effectShown = number; repaint(); }
   for (auto& c : cells) {
     const auto& g = c->field.group;
-    const bool used = !(mode == 0 && (g == "s3" || g == "s4")) && !(mode != 1 && g == "f2");
+    const bool twoSends = effectType >= 9;
+    const bool used = !(c->field.id == "fxSend2" && !twoSends) && !(mode == 0 && (g == "s3" || g == "s4")) && !(mode != 1 && g == "f2");
     c->setAlpha(used ? 1.0f : 0.35f);
   }
 }
@@ -137,7 +147,7 @@ void Panel::resized() {
   status.setBounds(bar1);
   list.setBounds(gap, top, listW, height - top - keysH - 2 * gap);
   keys.setBounds(gap, height - keysH - gap, width - 2 * gap, keysH);
-  int rows[7]{};
+  int rows[8]{};
   for (auto& c : cells) { const int k = groupColumn(c->field.group); c->setBounds(cellArea(k, rows[k]++)); }
 }
 void Panel::paint(juce::Graphics& g) {
@@ -153,13 +163,15 @@ void Panel::paint(juce::Graphics& g) {
     const auto a = cellArea(c, 0);
     g.drawText((c <= 4 ? "Source " : "Filter ") + juce::String(c <= 4 ? c : c - 4), a.getX(), top + 2, a.getWidth(), 20, juce::Justification::centred);
   }
+  g.drawText("Effect " + juce::String(effectShown + 1), filterX + 8, cellArea(7, -1).getY(), filterW - 16, 20, juce::Justification::centredLeft);
   g.setFont(juce::FontOptions(13.0f)); g.setColour(text);
-  int rows[7]{};
+  int rows[8]{};
   for (auto& f : fields()) {
     const int k = groupColumn(f.group), row = rows[k]++;
-    if (k != 0 && k != 1 && k != 5) continue;
+    if (k != 0 && k != 1 && k != 5 && k != 7) continue;
     const int x = k == 0 ? commonX : k == 1 ? sourceX : filterX, w = k == 0 ? commonLabel : k == 1 ? sourceLabel : filterLabel;
-    g.drawText(f.label, x + 8, cellArea(k, row).getY(), w - 10, rowH - 2, juce::Justification::centredLeft);
+    const auto label = f.id == "fx1" || f.id == "fx2" || f.id == "fx3" ? effectLabel(effectType, f.id.getLastCharacter() - '1') : f.label;
+    g.drawText(label, x + 8, cellArea(k, row).getY(), w - 10, rowH - 2, juce::Justification::centredLeft);
   }
 }
 

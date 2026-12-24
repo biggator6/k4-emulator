@@ -30,6 +30,7 @@ int Field::parse(const juce::String& s) const {
 }
 juce::String Field::fullName() const {
   if (group.startsWith("s")) return "Source " + group.substring(1) + " " + label;
+  if (group == "fx") return "Effect " + label;
   if (group.startsWith("f")) return "Filter " + group.substring(1) + " " + label;
   return label;
 }
@@ -44,6 +45,8 @@ static std::vector<Field> build() {
     f.push_back({id, label, g, byte, shift, bits, 0, c.size() - 1, 0, c, -1}); };
 
   num("common", "volume", "Volume", 10);
+  f.push_back({"effect", "Effect", "common", 11, 0, 5, 0, 31, 1, {}, -1});
+  pick("common", "submix", "Submix", 12, 0, 3, {"A", "B", "C", "D", "E", "F", "G", "H"});
   pick("common", "sourceMode", "Source mode", 13, 0, 2, {"Normal", "Twin", "Double"});
   pick("common", "playMode", "Play mode", 13, 2, 2, {"Poly 1", "Poly 2", "Solo 1", "Solo 2"});
   pick("common", "am12", "AM 1 > 2", 13, 4, 1, onOff);
@@ -111,6 +114,15 @@ static std::vector<Field> build() {
     pm(g, id("OffVel"), "Release < vel", 126 + i);
     pm(g, id("TimeKey"), "Times < key", 128 + i);
   }
+  auto fx = [&](juce::String id, juce::String label, int byte, int hi, int offset, juce::StringArray c = {}) {
+    f.push_back({id, label, "fx", byte, 0, 7, 0, hi, offset, c, -1}); };
+  fx("fxType", "Type", 0, 15, 1, effectNames());
+  fx("fx1", "Setting 1", 1, 7, 0);
+  fx("fx2", "Setting 2", 2, 7, 0);
+  fx("fx3", "Setting 3", 3, 31, 0);
+  fx("fxPan", "Pan", 10, 14, -7);
+  fx("fxSend1", "Send 1", 11, 100, 0);
+  fx("fxSend2", "Send 2", 12, 100, 0);
   return f;
 }
 const std::vector<Field>& fields() { static const auto f = build(); return f; }
@@ -123,14 +135,9 @@ juce::String patchName(const Patch& p) {
 void setPatchName(Patch& p, const juce::String& n) {
   for (int i = 0; i < 10; ++i) { const auto c = i < n.length() ? n[i] : ' '; p[(size_t) i] = (uint8_t) (c >= 32 && c < 127 ? c : ' '); }
 }
-void updateChecksum(Patch& p) {
-  int c = 0xa5;
-  for (size_t i = 0; i + 1 < p.size(); ++i) c += p[i];
-  p.back() = (uint8_t) (c & 127);
-}
 Patch initPatch() {
   Patch p{};
-  for (auto& f : fields()) f.set(p, f.offset == -50 ? 50 : f.offset == -24 ? 24 : 0);
+  for (auto& f : fields()) if (f.group != "fx") f.set(p, f.offset == -50 ? 50 : f.offset == -24 ? 24 : 0);
   auto put = [&](const char* id, int v) { for (auto& f : fields()) if (f.id == id) f.set(p, v); };
   put("volume", 100); put("bendRange", 2); put("vibSpeed", 50); put("lfoSpeed", 50); put("wheelDepth", 60);
   for (auto s : {"s1", "s2", "s3", "s4"}) {
@@ -141,6 +148,35 @@ Patch initPatch() {
   for (auto s : {"f1", "f2"}) { put((juce::String(s) + "Cutoff").toRawUTF8(), 100); put((juce::String(s) + "Sustain").toRawUTF8(), 50); }
   setPatchName(p, "Init"); updateChecksum(p);
   return p;
+}
+EffectControls readEffect(const EffectPatch& e, int submix) {
+  const auto s = (size_t) (10 + 3 * submix);
+  return {juce::jmin<int>(e[0], 15), juce::jmin<int>(e[1], 7), juce::jmin<int>(e[2], 7), juce::jmin<int>(e[3], 31),
+          juce::jmin<int>(e[s], 14), juce::jmin<int>(e[s + 1], 100), juce::jmin<int>(e[s + 2], 100)};
+}
+void writeEffect(EffectPatch& e, int submix, const EffectControls& c) {
+  const auto s = (size_t) (10 + 3 * submix);
+  e[0] = (uint8_t) c.type; e[1] = (uint8_t) c.p1; e[2] = (uint8_t) c.p2; e[3] = (uint8_t) c.p3;
+  e[s] = (uint8_t) c.pan; e[s + 1] = (uint8_t) c.send1; e[s + 2] = (uint8_t) c.send2;
+}
+EffectPatch initEffect() {
+  EffectPatch e{};
+  for (int i = 0; i < 8; ++i) writeEffect(e, i, {});
+  updateChecksum(e);
+  return e;
+}
+const juce::StringArray& effectNames() {
+  static const juce::StringArray n{"Reverb 1", "Reverb 2", "Reverb 3", "Reverb 4", "Gate reverb 1", "Gate reverb 2", "Delay", "Panpot delay", "Chorus",
+      "Drive + flanger", "Drive + delay", "Drive + reverb", "Delay + delay", "Delay + panpot", "Chorus + delay", "Chorus + panpot"};
+  return n;
+}
+juce::String effectLabel(int type, int setting) {
+  static const char* const labels[16][3] = {
+      {"Pre-delay", "Reverb time", "Tone"}, {"Pre-delay", "Reverb time", "Tone"}, {"Pre-delay", "Reverb time", "Tone"}, {"Pre-delay", "Reverb time", "Tone"},
+      {"Pre-delay", "Gate time", "Tone"}, {"Pre-delay", "Gate time", "Tone"}, {"Feedback", "Tone", "Delay"}, {"Feedback", "L/R delay", "Delay"},
+      {"Width", "Feedback", "Rate"}, {"Drive", "Flanger type", "1/2 balance"}, {"Drive", "Delay", "1/2 balance"}, {"Drive", "Reverb time", "1/2 balance"},
+      {"Delay 1", "Delay 2", "1/2 balance"}, {"Delay 1", "Delay 2", "1/2 balance"}, {"Chorus", "Delay", "1/2 balance"}, {"Chorus", "Delay", "1/2 balance"}};
+  return labels[juce::jlimit(0, 15, type)][juce::jlimit(0, 2, setting)];
 }
 juce::String slotName(int n) { return juce::String::charToString((juce::juce_wchar) ('A' + n / 16)) + "-" + juce::String(n % 16 + 1); }
 }  // namespace k4plug
