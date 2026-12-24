@@ -1,4 +1,4 @@
-# K4 Emulation plugin (0.3)
+# K4 Emulation plugin (0.4)
 
 An AU, VST3 and standalone instrument that plays Kawai K4 single patches, multis and drums with a new sound engine.
 
@@ -16,12 +16,12 @@ The first build downloads the JUCE framework and takes several minutes. The plug
 
 ## First use
 
-1. Click **ROM folder...** and pick the folder with your K4 files. The plugin recognises firmware 1.3 or 1.4 and wave ROMs
+1. Click **Choose the ROM folder...** (later: **Menu > ROM folder...**) and pick the folder with your K4 files. The plugin recognises firmware 1.3 or 1.4 and wave ROMs
    202, 203 and 204 by content, so names do not matter. It also looks inside .zip files (also a zip within a zip), but not .rar.
-2. Click **Load patches...** and pick a K4 bank (.syx, or a .mid file that contains the SysEx).
+2. Choose **Menu > Load patches...** and pick a K4 bank (.syx, or a .mid file that contains the SysEx).
 
 Changes to a patch are kept with your project. **Store** keeps the patch and its effect in the bank, **Revert** discards the
-changes, and **Save bank...** writes all patches and effects as SysEx. Patches share the 32 effects, as on the K4, so storing a
+changes, and **Menu > Save bank...** writes all patches and effects as SysEx. Patches share the 32 effects, as on the K4, so storing a
 changed effect changes it for every patch that uses it.
 
 The tabs above the list switch between singles, multis and drums. A multi plays up to eight singles with their own MIDI channel,
@@ -30,6 +30,26 @@ key zone, velocity range, submix, level and tuning. Storing a single changes it 
 ![The multi page](docs/multis.png)
 
 Projects saved with version 0.1 open without effects, multis and drums; load the bank again in them.
+
+## The window
+
+- Drag a knob up or down, or click its number to type a value. Double-click resets it. Right-click gives a menu.
+- Click a source card to edit that source below it. Drag the points of the envelopes, the filter curve, and the key zones of a multi.
+- Click a wave picture to choose from all 256 waves.
+- On the drum page, click a pad to hear and edit that key.
+- Settings that the current source mode or effect does not use are greyed out.
+- Drag the corner, or use **Menu > Window size**, to resize.
+
+## MIDI learn
+
+Turn on **MIDI learn**, click a control, then move a knob or slider on your controller. Repeat for more controls, and turn it off when done.
+
+![MIDI learn](docs/learn.png)
+
+- Every setting can be linked, also those of multis, effects and drum keys. One controller can move several settings; a setting has one controller.
+- Links work on any MIDI channel and cover the setting's whole range. Links of single settings rest while a multi plays, and the other way round.
+- A linked controller does only its new job, so linking CC 1, 7 or 64 replaces mod wheel, volume or hold pedal.
+- Links are saved with your project. **Menu > MIDI controllers** lists and removes them, and can keep them for new projects.
 
 ## Drums
 

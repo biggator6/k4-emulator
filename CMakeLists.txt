@@ -4,7 +4,7 @@ set(CMAKE_OSX_ARCHITECTURES "arm64;x86_64" CACHE STRING "Universal build")
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
   set(CMAKE_BUILD_TYPE Release)
 endif()
-project(K4Emulation VERSION 0.3.0 LANGUAGES C CXX)
+project(K4Emulation VERSION 0.4.0 LANGUAGES C CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
@@ -25,6 +25,7 @@ else()
   set(K4_FORMATS VST3 Standalone)
 endif()
 
+set(K4_WINDOW Source/PluginEditor.cpp Source/Controls.cpp Source/Views.cpp Source/Pages.cpp)
 juce_add_plugin(K4Emulation
   PRODUCT_NAME "K4 Emulation"
   COMPANY_NAME "K4Emulation"
@@ -40,7 +41,7 @@ juce_add_plugin(K4Emulation
   FORMATS ${K4_FORMATS})
 
 target_sources(K4Emulation PRIVATE
-  Source/Fields.cpp Source/PatchBank.cpp Source/RomSet.cpp Source/PluginProcessor.cpp Source/PluginEditor.cpp)
+  Source/Fields.cpp Source/PatchBank.cpp Source/RomSet.cpp Source/PluginProcessor.cpp ${K4_WINDOW})
 target_include_directories(K4Emulation PUBLIC engine Source)
 target_compile_definitions(K4Emulation PUBLIC
   JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_VST3_CAN_REPLACE_VST2=0)
@@ -52,7 +53,7 @@ option(K4_TESTS "Build the self test" OFF)
 if(K4_TESTS)
   juce_add_console_app(k4_selftest PRODUCT_NAME "k4_selftest")
   target_sources(k4_selftest PRIVATE tests/selftest.cpp
-    Source/Fields.cpp Source/PatchBank.cpp Source/RomSet.cpp Source/PluginProcessor.cpp Source/PluginEditor.cpp)
+    Source/Fields.cpp Source/PatchBank.cpp Source/RomSet.cpp Source/PluginProcessor.cpp ${K4_WINDOW})
   target_include_directories(k4_selftest PRIVATE engine Source)
   target_compile_definitions(k4_selftest PRIVATE JucePlugin_Name="K4 Emulation" JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_MODAL_LOOPS_PERMITTED=1)
   target_link_libraries(k4_selftest PRIVATE juce::juce_audio_utils juce::juce_cryptography juce::juce_recommended_config_flags)

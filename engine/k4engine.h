@@ -21,7 +21,45 @@ struct Curves {
     int m = std::abs(amount), x = amount < 0 ? v : 127 - v; return 127 - (2 * m * x >> 8 & 255); }
   static int timeMod(int amount, int v) { int m = std::abs(amount) * v >> 8; return amount < 0 ? m : -m; }
   int levelWord(int v) const { return W(0xa9e4 + 2 * std::clamp(v, 0, 127)); }
+  // Which sample zone a sampled wave uses at a pitch: the numbers the chip needs, and the zone's key.
+  struct Zone { int type, bank, start, loop, end, key; };
+  Zone zone(int pcm, int p) const {
+    int a = W(0xbbda + 2 * pcm), type = T(a++), key = p >> 6, z = 0, k = T(a++), hit = k;
+    if (key >= k) for (;;) { k = T(a++); if (key < k) break; hit = k; z++; }
+    while (k != 0xff) k = T(a++);
+    a += 6 * z;
+    int st = W(a); return {type, st >> 12, st << 4 & 0xffff, W(a + 2), W(a + 4), hit | (type & 64 ? 128 : 0)};
+  }
 };
+
+// A picture of wave 0-255: the lowest and highest value in each of `points` steps, one cycle or the whole sample.
+inline std::vector<std::pair<float, float>> waveShape(const std::vector<uint8_t>& firmware, const WaveRoms& w, int wave, int points) {
+  Curves t; t.rom = &firmware;
+  std::vector<std::pair<float, float>> out((size_t) points);
+  auto sample = [&w](long a, bool eight) { a &= 0x7ffff; return eight ? w.r8[(size_t) a] / 128.0f : w.r16[(size_t) a] / 32768.0f; };
+  float peak = 0.01f;
+  if (wave < 96) {
+    const int a = 0xb9ba + 3 * wave;
+    const long base = (t.T(a + 1) & 7L) << 16 | long(t.T(a + 2) + 1) << 8;
+    const bool eight = t.T(a) & 8;
+    for (int i = 0; i < points; i++) {
+      const int j = i * 512 / points;
+      const float x = j < 256 ? sample(base + j, eight) : j == 256 ? 0 : -sample(base + 512 - j, eight);
+      out[(size_t) i] = {x, x}; peak = std::max(peak, std::fabs(x));
+    }
+  } else {
+    const auto z = t.zone(wave - 96, 0xf00);
+    const long bank = (z.bank & 7L) << 16, length = std::max(1, std::abs(z.end - z.start)), dir = z.end < z.start ? -1 : 1;
+    for (int i = 0; i < points; i++) {
+      float lo = 1, hi = -1;
+      const long from = length * i / points, to = std::max(from + 1, length * (i + 1) / points);
+      for (long j = from; j < to; j += std::max(1L, (to - from) / 64)) { const float x = sample(bank + z.start + dir * j, z.type & 8); lo = std::min(lo, x); hi = std::max(hi, x); }
+      out[(size_t) i] = {lo, hi}; peak = std::max({peak, -lo, hi});
+    }
+  }
+  for (auto& p : out) { p.first /= peak; p.second /= peak; }
+  return out;
+}
 
 // How a part is used: the settings of one multi section. The defaults play a single patch by itself.
 struct PartSetup {
@@ -305,14 +343,6 @@ class Engine : private Curves {
     while (p >= 0x25c0) p -= 768;
     while (p < 0) p += 768;
     return p;
-  }
-  struct Zone { int type, bank, start, loop, end, key; };
-  Zone zone(int pcm, int p) const {
-    int a = W(0xbbda + 2 * pcm), type = T(a++), key = p >> 6, z = 0, k = T(a++), hit = k;
-    if (key >= k) for (;;) { k = T(a++); if (key < k) break; hit = k; z++; }
-    while (k != 0xff) k = T(a++);
-    a += 6 * z;
-    int st = W(a); return {type, st >> 12, st << 4 & 0xffff, W(a + 2), W(a + 4), hit | (type & 64 ? 128 : 0)};
   }
   int pitchWord(int v, int s) const { return waveWord(part[voice[v].part].src[2 * voice[v].pair + s].wave, pitchIndex(v, s), zones[v][s]); }
   int waveWord(int wave, int p, int key) const {

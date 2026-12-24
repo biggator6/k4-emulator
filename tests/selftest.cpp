@@ -1,4 +1,4 @@
-// Self test. Arguments: ROM_FOLDER BANK.syx [EVENTS.txt PROGRAM OUT.wav] [SCREENSHOT.png]
+// Self test. Arguments: ROM_FOLDER BANK.syx [EVENTS.txt PROGRAM OUT.raw [SCREENSHOT.png]], or ROM_FOLDER BANK.syx SCREENSHOT.png for pictures only.
 #include "PluginEditor.h"
 #include <fstream>
 #include <iostream>
@@ -64,13 +64,116 @@ static void multisAndDrums(Processor& p, const PatchBank& expected, const juce::
     check(n.drums == 1 && level1.get(c.drums.data() + drumKeyStart(3)) == 77 && n.effects == 32, "drums can be saved by themselves"); tmp.deleteFile(); }
   p.loadPatches(bankFile); p.loadProgram(0); quiet();
 }
+static void midiLearn(Processor& p) {
+  using M = juce::MidiMessage;
+  auto cc = [&](int n, int v) { play(p, one(M::controllerEvent(5, n, v)), 1); juce::MessageManager::getInstance()->runDispatchLoopUntil(120); };
+  auto value = [&](const char* id) { return p.fieldValue((size_t) Target::parse(id)->index); };
+  auto sectionLevel = [&] { return p.multiValue(find(sectionFields(), "level"), sectionStart(2)); };
+  const auto level3 = Target{Target::multi, &find(sectionFields(), "level"), sectionStart(2), 0}.id();
+  const auto drum = Target{Target::drums, &find(drumKeyFields(), "tune2"), drumKeyStart(5), 0}.id();
+  const auto send = Target{Target::multiEffect, &find(laneFields(), "fxSend1"), laneStart(7), 0}.id();
+  int known = 0, count = 0;
+  auto round = [&](const Target& t) { ++count; const auto r = Target::parse(t.id()); known += r && r->id() == t.id() && r->field == t.field && r->offset == t.offset && r->kind == t.kind; };
+  for (auto& f : fields()) round({Target::parameter, &f, 0, 0});
+  for (int s = 0; s < 8; ++s) { for (auto& f : sectionFields()) round({Target::multi, &f, sectionStart(s), 0}); for (auto& f : laneFields()) round({Target::multiEffect, &f, laneStart(s), 0}); }
+  for (int k = 0; k < 61; ++k) for (auto& f : drumKeyFields()) round({Target::drums, &f, drumKeyStart(k), 0});
+  check(known == count && !Target::parse("nothing") && !Target::parse("multi/3/level"), "MIDI learn names are unique and stable: " + juce::String(known));
+
+  p.loadProgram(0);
+  for (auto& [id, n] : std::vector<std::pair<juce::String, int>>{{"f1Cutoff", 20}, {"s1Mute", 21}, {level3, 20}, {drum, 22}, {send, 23}, {"output", 7}, {"fxPan", 1}}) { p.learn(id); cc(n, 64); }
+  check(p.ccLinks().size() == 7 && p.learning().isEmpty() && p.linkedCc("f1Cutoff") == 20, "controllers are learned");
+  cc(20, 0); const int low = value("f1Cutoff"); cc(20, 127); const int high = value("f1Cutoff");
+  cc(21, 127); const bool muted = value("s1Mute") == 1; cc(21, 0);
+  check(low == 0 && high == 100 && muted && value("s1Mute") == 0, "a controller covers the whole range");
+  play(p, one(M::controllerEvent(1, 20, 0)), 1);
+  check(value("f1Cutoff") == 0, "a controller works at once, before the window follows");
+  cc(1, 127); cc(7, 0);
+  check(value("fxPan") == 14 && p.state.getRawParameterValue("output")->load() < -39.0f, "a learned controller replaces its usual job"); cc(7, 98); cc(1, 64);
+  p.loadMulti(0); const int cutoff = value("f1Cutoff");
+  cc(20, 127); const int full = sectionLevel(); cc(20, 0);
+  cc(22, 0); cc(23, 127);
+  check(full == 100 && sectionLevel() == 0 && value("f1Cutoff") == cutoff && p.drumValue(find(drumKeyFields(), "tune2"), drumKeyStart(5)) == 0
+        && p.multiEffectValue(find(laneFields(), "fxSend1"), laneStart(7)) == 100, "multi, effect and drum settings follow controllers");
+  juce::MemoryBlock st; p.getStateInformation(st);
+  { Processor q; q.setStateInformation(st.getData(), (int) st.getSize()); check(q.ccLinks().size() == 7 && q.linkedCc(drum) == 22, "MIDI links are saved with the project"); }
+  p.learn("f1Cutoff"); cc(30, 5); check(p.linkedCc("f1Cutoff") == 30 && p.ccLinks().size() == 7, "learning again moves the link");
+  p.learn("f1Res"); p.learn({}); cc(31, 5); check(p.linkedCc("f1Res") == -1, "learning can be cancelled");
+  p.forget("f1Cutoff"); check(p.linkedCc("f1Cutoff") == -1, "a link can be removed");
+  p.forgetAll();
+}
 static void snapshot(juce::Component& c, const juce::File& f) {
   juce::PNGImageFormat png; juce::FileOutputStream os{f}; os.setPosition(0); os.truncate();
   png.writeImageToStream(c.createComponentSnapshot(c.getLocalBounds(), true, 1.0f), os);
 }
 static void click(juce::Component& c, const juce::String& text) {
-  if (auto* b = dynamic_cast<juce::TextButton*>(&c); b && b->getButtonText() == text) b->onClick();
+  if (auto* b = dynamic_cast<juce::TextButton*>(&c); b && b->getButtonText() == text) { if (b->getClickingTogglesState()) b->setToggleState(!b->getToggleState(), juce::dontSendNotification); b->onClick(); }
   for (auto* child : c.getChildren()) click(*child, text);
+}
+static bool openWaves(juce::Component& c) {
+  if (auto* w = dynamic_cast<WaveView*>(&c); w && w->isVisible()) { w->browse(); return true; }
+  for (auto* child : c.getChildren()) if (openWaves(*child)) return true;
+  return false;
+}
+static void closeBoxes(juce::Component& c) {
+  if (auto* b = dynamic_cast<juce::CallOutBox*>(&c)) { b->dismiss(); juce::MessageManager::getInstance()->runDispatchLoopUntil(200); return; }
+  for (int i = c.getNumChildComponents(); --i >= 0;) closeBoxes(*c.getChildComponent(i));
+}
+template <class T> static T* findChild(juce::Component& c, const std::function<bool(T&)>& ok) {
+  if (auto* t = dynamic_cast<T*>(&c); t && t->isVisible() && ok(*t)) return t;
+  for (auto* child : c.getChildren()) if (child->isVisible()) if (auto* t = findChild<T>(*child, ok)) return t;
+  return nullptr;
+}
+static void drag(juce::Component& c, juce::Point<float> from, juce::Point<float> to) {
+  const auto now = juce::Time::getCurrentTime();
+  const auto event = [&](juce::Point<float> at) {
+    return juce::MouseEvent(juce::Desktop::getInstance().getMainMouseSource(), at, juce::ModifierKeys::leftButtonModifier, juce::MouseInputSource::defaultPressure, juce::MouseInputSource::defaultOrientation,
+                            juce::MouseInputSource::defaultRotation, juce::MouseInputSource::defaultTiltX, juce::MouseInputSource::defaultTiltY, &c, &c, now, from, now, 1, at != from); };
+  c.mouseDown(event(from)); c.mouseDrag(event(to)); c.mouseUp(event(to));
+}
+static void window(Processor& p) {
+  p.loadProgram(17);
+  std::unique_ptr<juce::AudioProcessorEditor> ed(p.createEditor());
+  auto wait = [] { juce::MessageManager::getInstance()->runDispatchLoopUntil(200); };
+  auto knob = [&](const char* id) { return findChild<Knob>(*ed, [id](Knob& k) { return k.binding.id == id; }); };
+  auto value = [&](const char* id) { return p.fieldValue((size_t) Target::parse(id)->index); };
+  auto same = [&] { return p.editedPatch() == p.memory().patches[17]; };
+  wait(); check(same() && !p.edited(), "opening the window changes nothing");
+  knob("f1Cutoff")->setValue(33, juce::sendNotificationSync); check(value("f1Cutoff") == 33 && p.edited(), "a knob moves its setting");
+  { auto* v = findChild<EnvelopeView>(*ed, [](EnvelopeView& e) { return e.getTitle() == "Source 1 envelope" && e.getWidth() > 200; });
+    const int d = value("s1Decay"), r = value("s1Release"); drag(*v, {80, 85}, {130, 40});
+    check(value("s1Decay") > d && value("s1Sustain") > 30 && value("s1Release") == r, "the envelope can be dragged"); }
+  { auto* v = findChild<FilterView>(*ed, [](FilterView&) { return true; }); drag(*v, {50, 50}, {90, 20}); check(value("f1Cutoff") > 33 && value("f1Res") > 0, "the filter picture can be dragged"); }
+  auto& panel = *ed->getChildComponent(0);
+  auto middle = [&](juce::Component& c) { return panel.getLocalArea(&c, c.getLocalBounds()).getCentre(); };
+  auto* attack = knob("s1Attack"); click(*ed, "MIDI learn"); wait();
+  auto* overlay = dynamic_cast<LearnOverlay*>(panel.getComponentAt(middle(*attack)));
+  check(overlay && !dynamic_cast<LearnOverlay*>(panel.getComponentAt(100, 70)), "MIDI learn catches controls and leaves the rest usable");
+  if (overlay) drag(*overlay, middle(*attack).toFloat(), middle(*attack).toFloat());
+  check(p.learning() == "s1Attack", "clicking a control waits for a controller");
+  play(p, one(juce::MidiMessage::controllerEvent(1, 74, 9)), 1); wait(); play(p, one(juce::MidiMessage::controllerEvent(1, 74, 127)), 1); wait();
+  check(p.linkedCc("s1Attack") == 74 && value("s1Attack") == 100 && juce::roundToInt(attack->getValue()) == 100, "the knob follows the learned controller");
+  click(*ed, "MIDI learn"); p.forgetAll();
+  click(*ed, "Multis"); wait(); check(p.multiMode(), "the multi tab starts the multi");
+  { auto& low = find(sectionFields(), "low"); auto& high = find(sectionFields(), "high");
+    auto* v = findChild<ZoneView>(*ed, [](ZoneView&) { return true; }); p.setMultiValue(low, sectionStart(0), 0); p.setMultiValue(high, sectionStart(0), 127);
+    drag(*v, {1, 5}, {(float) v->getWidth() / 2, 5}); check(p.multiValue(low, sectionStart(0)) > 55 && p.multiValue(high, sectionStart(0)) == 127, "key zones can be dragged"); }
+  for (const char* page : {"Drums", "Singles", "Multis", "Drums", "Singles"}) { click(*ed, page); wait(); }
+  p.loadProgram(17);
+}
+static void pictures(Processor& p, const juce::File& png) {
+  p.loadProgram(17);
+  std::unique_ptr<juce::AudioProcessorEditor> ed(p.createEditor());
+  juce::MessageManager::getInstance()->runDispatchLoopUntil(200);
+  ed->addToDesktop(0); ed->setVisible(true); ed->toFront(true);
+  play(p, one(juce::MidiMessage::allNotesOff(1)), 1);
+  auto wait = [] { juce::MessageManager::getInstance()->runDispatchLoopUntil(200); };
+  auto save = [&](const char* name) { wait(); snapshot(*ed, png.getSiblingFile(png.getFileNameWithoutExtension() + name + ".png")); };
+  save("");
+  p.learn("f1Cutoff"); play(p, one(juce::MidiMessage::controllerEvent(1, 74, 64)), 1); wait();
+  p.learn("f1Res"); play(p, one(juce::MidiMessage::controllerEvent(1, 71, 32)), 1); wait();
+  p.loadProgram(17); click(*ed, "MIDI learn"); p.learn("s1Attack"); save("_learn"); p.learn({}); click(*ed, "MIDI learn");
+  openWaves(*ed); save("_waves"); closeBoxes(*ed);
+  click(*ed, "Multis"); save("_multis"); click(*ed, "Drums"); save("_drums");
 }
 int main(int argc, char** argv) {
   juce::ScopedJuceInitialiser_GUI gui;
@@ -85,6 +188,8 @@ int main(int argc, char** argv) {
   check(play(p, one(juce::MidiMessage::noteOn(1, 60, 1.0f)), 100) > 0.01f, "Init patch sounds");
   play(p, one(juce::MidiMessage::allNotesOff(1)), 400);
   { const auto n = p.loadPatches(bankFile); check(n.singles == 64 && n.effects >= 31 && n.multis == 64 && n.drums == 1, "patches loaded: " + juce::String(n.singles) + ", effects: " + juce::String(n.effects)); }
+
+  if (argc == 4) { pictures(p, juce::File(argv[3])); return 0; }   // only the screenshots
 
   PatchBank expected; expected.load(bankFile);
   int same = 0, sameFx = 0, sounding = 0;
@@ -140,6 +245,8 @@ int main(int argc, char** argv) {
   }
   check(fine && heard, "all 16 effects sound and stay in range");
   multisAndDrums(p, expected, bankFile);
+  midiLearn(p); window(p);
+  p.loadPatches(bankFile);
 
   if (argc > 5) {
     p.loadProgram(juce::String(argv[4]).getIntValue()); p.prepareToPlay(48000, 256);
@@ -151,14 +258,7 @@ int main(int argc, char** argv) {
     std::ofstream o(argv[5], std::ios::binary);   // interleaved stereo, 32-bit float
     for (int i = 0; i < len; ++i) for (int c = 0; c < 2; ++c) { const float x = out.getSample(c, i); o.write((const char*) &x, 4); }
   }
-  if (argc > 6) {
-    p.loadProgram(17);
-    std::unique_ptr<juce::AudioProcessorEditor> ed(p.createEditor());
-    juce::MessageManager::getInstance()->runDispatchLoopUntil(200);
-    const juce::File png(argv[6]);
-    snapshot(*ed, png);
-    for (const char* page : {"Multis", "Drums"}) { click(*ed, page); juce::MessageManager::getInstance()->runDispatchLoopUntil(200); snapshot(*ed, png.getSiblingFile(png.getFileNameWithoutExtension() + "_" + juce::String(page).toLowerCase() + ".png")); }
-  }
+  if (argc > 6) pictures(p, juce::File(argv[6]));
   std::cout << (failures ? "FAILED" : "all passed") << std::endl;
   return failures != 0;
 }

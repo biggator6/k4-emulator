@@ -1,11 +1,24 @@
 #pragma once
 #include <juce_audio_utils/juce_audio_utils.h>
+#include <optional>
 #include "PatchBank.h"
 #include "RomSet.h"
 #include "k4effects.h"
 #include "k4engine.h"
 
 namespace k4plug {
+// Anything a MIDI controller can be linked to: a host parameter, or a byte field of the multi, its effect or the drums.
+struct Target {
+  enum Kind { parameter, multi, multiEffect, drums };
+  Kind kind = parameter;
+  const Field* field = nullptr;                // null for the output level
+  size_t offset = 0;                           // where the section, submix or drum key starts
+  int index = 0;                               // position among the parameters; the output level comes last
+  juce::String id() const;                     // stable name, used in projects
+  static std::optional<Target> parse(const juce::String& id);
+};
+struct CcLink { int cc; Target target; };
+
 class Processor : public juce::AudioProcessor, private juce::Timer {
  public:
   Processor();
@@ -42,6 +55,17 @@ class Processor : public juce::AudioProcessor, private juce::Timer {
   juce::AudioProcessorValueTreeState state;
   juce::MidiKeyboardState keyboard;            // the keys in the window
   std::atomic<bool> keysPlayDrums{false};
+  std::shared_ptr<const RomSet> romSet() const { return roms; }
+  bool edited() const;                         // the current patch or multi differs from the stored one
+
+  // MIDI learn. While a target is waiting, the next controller that moves is linked to it.
+  void learn(const juce::String& targetId);    // an empty id stops waiting
+  juce::String learning() const { return waiting; }
+  int linkedCc(const juce::String& targetId) const;   // -1 if none
+  void forget(const juce::String& targetId);
+  void forgetAll();
+  const std::vector<CcLink>& ccLinks() const { return links; }
+  void keepLinksForNewProjects() const;
   std::atomic<int> revision{0};                // changes when the bank, program or name does
 
   // ---- AudioProcessor ----
@@ -81,6 +105,15 @@ class Processor : public juce::AudioProcessor, private juce::Timer {
   void applySetup();                           // brings the engine in line with the mode, multi and drums
   static juce::PropertiesFile::Options settingsOptions();
 
+  bool moveLinked(int cc, int value);          // audio thread; false if nothing in use is linked to this controller
+  juce::String linksToText() const;
+  void linksFromText(const juce::String&);
+  void changeLinks(std::vector<CcLink>);
+
+  std::vector<CcLink> links;                   // changed on the message thread under the lock
+  juce::String waiting;
+  std::atomic<int> waitingCc{-1};              // -1 not waiting, -2 waiting, else the controller that moved
+  std::vector<std::atomic<int>> ccMoved;       // per parameter: a controller value the host has not been told about, or -1
   std::vector<std::atomic<float>*> raw;
   std::atomic<float>* gain = nullptr;
   PatchBank bank;

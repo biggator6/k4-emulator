@@ -17,12 +17,14 @@ static juce::AudioProcessorValueTreeState::ParameterLayout layout() {
 }
 
 Processor::Processor()
-    : AudioProcessor(BusesProperties().withOutput("Output", juce::AudioChannelSet::stereo(), true)), state(*this, nullptr, "K4", layout()) {
+    : AudioProcessor(BusesProperties().withOutput("Output", juce::AudioChannelSet::stereo(), true)), state(*this, nullptr, "K4", layout()), ccMoved(fields().size() + 1) {
+  for (auto& m : ccMoved) m = -1;
   for (auto& f : fields()) raw.push_back(state.getRawParameterValue(f.id));
   gain = state.getRawParameterValue("output");
   juce::PropertiesFile settings(settingsOptions());
   juce::File folder(settings.getValue("romFolder", settingsOptions().getDefaultFile().getSiblingFile("ROMs").getFullPathName()));
   roms = RomSet::find(folder, romText);
+  linksFromText(settings.getValue("ccLinks"));
   startTimerHz(30);
 }
 Processor::~Processor() { stopTimer(); }
@@ -70,7 +72,95 @@ bool Processor::isBusesLayoutSupported(const BusesLayout& l) const {
   return l.getMainOutputChannelSet() == juce::AudioChannelSet::stereo() || l.getMainOutputChannelSet() == juce::AudioChannelSet::mono();
 }
 
+// ---- MIDI learn ----
+static int ccValue(const Field& f, int cc) { return f.low + (cc * (f.high - f.low) + 63) / 127; }
+juce::String Target::id() const {
+  if (kind == parameter) return field ? field->id : "output";
+  static const char* const names[] = {"", "multi", "multifx", "drums"};
+  return juce::String(names[kind]) + "/" + juce::String((int) offset) + "/" + field->id;
+}
+std::optional<Target> Target::parse(const juce::String& id) {
+  if (id == "output") return Target{parameter, nullptr, 0, (int) fields().size()};
+  if (!id.containsChar('/')) {
+    for (size_t i = 0; i < fields().size(); ++i) if (fields()[i].id == id) return Target{parameter, &fields()[i], 0, (int) i};
+    return {};
+  }
+  const auto part = juce::StringArray::fromTokens(id, "/", {});
+  if (part.size() != 3) return {};
+  const auto offset = (size_t) juce::jmax(0, part[1].getIntValue());
+  auto pick = [&](Kind k, const std::vector<Field>& list) -> std::optional<Target> {
+    for (auto& f : list) if (f.id == part[2]) return Target{k, &f, offset, 0};
+    return {};
+  };
+  if (part[0] == "multi" && offset == 0) return pick(multi, multiFields());
+  if (part[0] == "multi" && offset >= 12 && offset <= sectionStart(7)) return pick(multi, sectionFields());
+  if (part[0] == "multifx" && offset == 0) return pick(multiEffect, effectFields());
+  if (part[0] == "multifx" && offset >= 10 && offset <= laneStart(7)) return pick(multiEffect, laneFields());
+  if (part[0] == "drums" && offset == 0) return pick(drums, drumFields());
+  if (part[0] == "drums" && offset >= 11 && offset <= drumKeyStart(60)) return pick(drums, drumKeyFields());
+  return {};
+}
+void Processor::learn(const juce::String& id) { waitingCc = -1; waiting = id; if (id.isNotEmpty()) waitingCc = -2; }
+int Processor::linkedCc(const juce::String& id) const { for (auto& l : links) if (l.target.id() == id) return l.cc; return -1; }
+void Processor::changeLinks(std::vector<CcLink> l) {
+  { const juce::SpinLock::ScopedLockType sl(lock); std::swap(links, l); }
+  updateHostDisplay(ChangeDetails().withNonParameterStateChanged(true));
+}
+void Processor::forget(const juce::String& id) {
+  auto l = links;
+  l.erase(std::remove_if(l.begin(), l.end(), [&](const CcLink& x) { return x.target.id() == id; }), l.end());
+  changeLinks(std::move(l));
+}
+void Processor::forgetAll() { changeLinks({}); }
+juce::String Processor::linksToText() const {
+  juce::StringArray a;
+  for (auto& l : links) a.add(juce::String(l.cc) + "=" + l.target.id());
+  return a.joinIntoString(";");
+}
+void Processor::linksFromText(const juce::String& s) {
+  std::vector<CcLink> l;
+  for (auto& item : juce::StringArray::fromTokens(s, ";", {})) {
+    const int cc = item.upToFirstOccurrenceOf("=", false, false).getIntValue();
+    if (const auto t = Target::parse(item.fromFirstOccurrenceOf("=", false, false)); t && cc >= 0 && cc < 120) l.push_back({cc, *t});
+  }
+  const juce::SpinLock::ScopedLockType sl(lock);
+  std::swap(links, l);
+}
+void Processor::keepLinksForNewProjects() const { juce::PropertiesFile p(settingsOptions()); p.setValue("ccLinks", linksToText()); p.save(); }
+bool Processor::moveLinked(int cc, int v) {
+  bool used = false;
+  for (auto& l : links) {
+    if (l.cc != cc) continue;
+    const auto& t = l.target;
+    // Links to the page that is not playing rest, so that a controller can have one job in singles and another in multis.
+    if (t.kind == Target::parameter ? t.field && inMulti : t.kind != Target::drums && !inMulti) continue;
+    used = true;
+    if (t.kind == Target::parameter) {
+      if (t.field) raw[(size_t) t.index]->store((float) ccValue(*t.field, v)); else gain->store(-40.0f + 52.0f * (float) v / 127.0f);
+      ccMoved[(size_t) t.index] = v;
+      continue;
+    }
+    const int before = k4::multiEffect(multi.data());
+    auto* data = t.kind == Target::multi ? multi.data() : t.kind == Target::multiEffect ? multiEffect.data() : bank.drums.data();
+    t.field->set(data + t.offset, ccValue(*t.field, v));
+    if (t.kind == Target::drums) bank.haveDrums = true;
+    if (const int now = k4::multiEffect(multi.data()); now != before) multiEffect = bank.effects[(size_t) now];
+    stale = true;
+  }
+  if (used) applySetup();
+  return used;
+}
+
 // ---- patches (message thread) ----
+bool Processor::edited() const {
+  if (multiMode()) {
+    const auto& m = bank.multis[(size_t) currentMulti];
+    return !std::equal(m.begin(), m.end() - 1, multi.begin()) || !std::equal(multiEffect.begin(), multiEffect.end() - 1, bank.effects[(size_t) k4::multiEffect(multi.data())].begin());
+  }
+  const auto p = editedPatch(); const auto e = editedEffect();
+  const auto& q = bank.patches[(size_t) current]; const auto& f = bank.effects[(size_t) shownEffect.load()];
+  return !std::equal(p.begin(), p.end() - 1, q.begin()) || !std::equal(e.begin(), e.end() - 1, f.begin());
+}
 Patch Processor::editedPatch() const {
   Patch p = base;
   for (size_t i = 0; i < fxFirst; ++i) fields()[i].set(p, fieldValue(i));
@@ -162,6 +252,21 @@ bool Processor::savePatches(const juce::File& f) const {
   return f.replaceWithData(mb.getData(), mb.getSize());
 }
 void Processor::timerCallback() {
+  for (size_t i = 0; i < ccMoved.size(); ++i) {              // tell the host about parameters moved by MIDI controllers
+    const int v = ccMoved[i].exchange(-1);
+    if (v < 0) continue;
+    if (i < fields().size()) setControl(i, ccValue(fields()[i], v));
+    else state.getParameter("output")->setValueNotifyingHost((float) v / 127.0f);
+  }
+  if (const int cc = waitingCc.load(); cc >= 0 && waiting.isNotEmpty()) {
+    auto l = links;
+    if (const auto t = Target::parse(waiting)) {
+      l.erase(std::remove_if(l.begin(), l.end(), [&](const CcLink& x) { return x.target.id() == waiting; }), l.end());
+      l.push_back({cc, *t});
+    }
+    changeLinks(std::move(l));
+    learn({});
+  }
   if (const int m = pendingMulti.exchange(-1); m >= 0) { currentMulti = m; ++revision; }
   const int p = pending.load();
   if (p < 0) {                                 // let the effect controls follow a new effect number or submix
@@ -185,6 +290,7 @@ void Processor::releasePedals() {
 }
 void Processor::startPatch(const Patch& p) {
   playing = p;
+  for (auto& m : ccMoved) m = -1;              // the new patch wins over a controller moved just before
   if (!playingMulti) { engine->setPatch(p.data()); releasePedals(); }
 }
 void Processor::applySetup() {
@@ -228,6 +334,10 @@ void Processor::handleMidi(const juce::MidiMessage& m, bool fromWindow) {
     Patch p;
     if (!inMulti && PatchBank::parseSingle(m.getRawData(), m.getRawDataSize(), p)) { incoming = p; startPatch(p); pending = 64; }
     return;
+  }
+  if (m.isController() && m.getControllerNumber() < 120 && !fromWindow) {
+    if (waitingCc.load() != -1) { waitingCc = m.getControllerNumber(); return; }
+    if (moveLinked(m.getControllerNumber(), m.getControllerValue())) return;
   }
   const int channel = m.getChannel() - 1, drumChannel = bank.drums[0] & 15;
   const bool drums = fromWindow ? keysPlayDrums.load() : bank.haveDrums && channel == drumChannel;
@@ -321,6 +431,7 @@ void Processor::getStateInformation(juce::MemoryBlock& out) {
   const auto all = editedPatch();
   const auto effect = editedEffect();
   xml->setAttribute("version", 1);
+  xml->setAttribute("ccLinks", linksToText());
   xml->setAttribute("program", current);
   xml->setAttribute("multiMode", multiMode());
   xml->setAttribute("multiProgram", currentMulti);
@@ -337,6 +448,7 @@ void Processor::setStateInformation(const void* data, int size) {
   const auto xml = getXmlFromBinary(data, size);
   if (!xml || !xml->hasTagName("K4State")) return;
   auto decode = [&](const char* key) { juce::MemoryOutputStream o; juce::Base64::convertFromBase64(o, xml->getStringAttribute(key)); return o.getMemoryBlock(); };
+  if (xml->hasAttribute("ccLinks")) linksFromText(xml->getStringAttribute("ccLinks"));
   auto fresh = bank;
   if (fresh.loadBytes(decode("bank")).singles == 64) { const juce::SpinLock::ScopedLockType sl(lock); bank = fresh; }
   current = juce::jlimit(0, 63, xml->getIntAttribute("program"));
