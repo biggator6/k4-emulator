@@ -1,4 +1,5 @@
 #include "PatchBank.h"
+#include <juce_cryptography/juce_cryptography.h>
 
 namespace k4plug {
 // SysEx layout: F0 40 channel function 00 04 kind number data F7
@@ -76,6 +77,52 @@ PatchBank::Found PatchBank::load(const juce::File& f) {
   juce::MemoryBlock mb;
   if (f.getSize() > 16 * 1024 * 1024 || !f.loadFileAsData(mb)) return {};
   return loadBytes(mb);
+}
+bool PatchBank::empty() const {
+  const auto init = initPatch(); const auto dry = initEffect();
+  return !haveMultis && !haveDrums && std::all_of(patches.begin(), patches.end(), [&](auto& p) { return p == init; })
+      && std::all_of(effects.begin(), effects.end(), [&](auto& e) { return e == dry; });
+}
+static bool hasFactoryNames(const PatchBank& b) {
+  juce::MemoryBlock names;
+  for (auto& p : b.patches) names.append(p.data(), 10);
+  return juce::SHA256(names).toHexString() == "fa603c407fd8ee36ed9ce1e11b724d2c81a0c32b20bfca2e26b6e7c67b40d934";
+}
+juce::String PatchBank::loadFactory(const juce::File& folder) {
+  constexpr juce::int64 largest = 1024 * 1024;               // banks are about 15 KB
+  constexpr const char* types = ".syx;.mid;.midi";
+  if (!folder.isDirectory()) return {};
+  for (const bool deeper : {false, true}) {                  // subfolders only if the folder itself has no bank
+    PatchBank best;
+    juce::String bestName;
+    int bestRank = -1, plain = 0, looked = 0;
+    auto consider = [&](const juce::MemoryBlock& mb, const juce::String& name) {
+      PatchBank b;
+      const auto found = b.loadBytes(mb);
+      if (found.singles != 64) return;                       // part of a bank, or several in one file
+      const int kind = hasFactoryNames(b) ? 2 : name.containsIgnoreCase("factory") ? 1 : 0;
+      plain += kind == 0;
+      if (const int rank = kind * 1000 + found.total(); rank > bestRank) { bestRank = rank; best = b; bestName = name; }   // the most complete copy
+    };
+    for (const auto& entry : juce::RangedDirectoryIterator(folder, deeper, "*", juce::File::findFiles)) {
+      if (++looked > 5000) break;
+      const auto f = entry.getFile();
+      juce::MemoryBlock mb;
+      if (f.hasFileExtension(types)) { if (entry.getFileSize() <= largest && f.loadFileAsData(mb)) consider(mb, f.getFileName()); }
+      else if (f.hasFileExtension("zip")) {
+        juce::ZipFile zip(f);
+        for (int i = 0; i < zip.getNumEntries(); ++i) {
+          const auto* e = zip.getEntry(i);
+          const juce::String name = e->filename.fromLastOccurrenceOf("/", false, false);
+          if (e->uncompressedSize > largest || !(name.endsWithIgnoreCase(".syx") || name.endsWithIgnoreCase(".mid") || name.endsWithIgnoreCase(".midi"))) continue;
+          if (std::unique_ptr<juce::InputStream> in(zip.createStreamForEntry(i)); in) { mb.reset(); in->readIntoMemoryBlock(mb, (ssize_t) largest); consider(mb, name); }
+        }
+      }
+    }
+    if (bestRank >= 1000 || plain == 1) { *this = best; return bestName; }
+    if (plain > 1) return {};                                // several banks, and no telling which is meant
+  }
+  return {};
 }
 juce::MemoryBlock PatchBank::toSysEx() const {
   juce::MemoryBlock mb;

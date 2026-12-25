@@ -1,4 +1,4 @@
-# K4 Emulation plugin (0.4)
+# K4 Emulation plugin (0.4.1)
 
 An AU, VST3 and standalone instrument that plays Kawai K4 single patches, multis and drums with a new sound engine.
 
@@ -18,7 +18,10 @@ The first build downloads the JUCE framework and takes several minutes. The plug
 
 1. Click **Choose the ROM folder...** (later: **Menu > ROM folder...**) and pick the folder with your K4 files. The plugin recognises firmware 1.3 or 1.4 and wave ROMs
    202, 203 and 204 by content, so names do not matter. It also looks inside .zip files (also a zip within a zip), but not .rar.
-2. Choose **Menu > Load patches...** and pick a K4 bank (.syx, or a .mid file that contains the SysEx).
+2. Put the K4's factory bank (.syx, or a .mid file that contains the SysEx, also in a .zip) in the same folder and every new
+   instance starts with it. It is recognised by its patch names. Otherwise a bank with "factory" in its file name is used, or the
+   only bank in the folder. **Menu > Load factory sounds** brings it back later.
+3. **Menu > Load patches...** opens any other K4 bank. A project keeps the bank it was saved with.
 
 Changes to a patch are kept with your project. **Store** keeps the patch and its effect in the bank, **Revert** discards the
 changes, and **Menu > Save bank...** writes all patches and effects as SysEx. Patches share the 32 effects, as on the K4, so storing a

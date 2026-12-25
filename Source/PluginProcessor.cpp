@@ -22,9 +22,9 @@ Processor::Processor()
   for (auto& f : fields()) raw.push_back(state.getRawParameterValue(f.id));
   gain = state.getRawParameterValue("output");
   juce::PropertiesFile settings(settingsOptions());
-  juce::File folder(settings.getValue("romFolder", settingsOptions().getDefaultFile().getSiblingFile("ROMs").getFullPathName()));
-  roms = RomSet::find(folder, romText);
+  roms = RomSet::find(romFolder(), romText);
   linksFromText(settings.getValue("ccLinks"));
+  if (roms) loadFactorySounds();               // a saved project replaces them with its own bank
   startTimerHz(30);
 }
 Processor::~Processor() { stopTimer(); }
@@ -34,7 +34,17 @@ juce::PropertiesFile::Options Processor::settingsOptions() {
   o.applicationName = "settings"; o.folderName = "K4Emulation"; o.filenameSuffix = ".xml"; o.osxLibrarySubFolder = "Application Support";
   return o;
 }
-juce::File Processor::romFolder() const { return juce::PropertiesFile(settingsOptions()).getValue("romFolder"); }
+juce::File Processor::romFolder() const {
+  return juce::File(juce::PropertiesFile(settingsOptions()).getValue("romFolder", settingsOptions().getDefaultFile().getSiblingFile("ROMs").getFullPathName()));
+}
+juce::String Processor::loadFactorySounds() {
+  PatchBank fresh;
+  const auto file = fresh.loadFactory(romFolder());
+  if (file.isEmpty()) return {};
+  { const juce::SpinLock::ScopedLockType sl(lock); bank = fresh; stale = true; }
+  if (multiMode()) loadMulti(0); else loadProgram(0);
+  return file;
+}
 void Processor::setRomFolder(const juce::File& folder) {
   juce::String text;
   auto found = RomSet::find(folder, text);
@@ -47,6 +57,7 @@ void Processor::setRomFolder(const juce::File& folder) {
     { const juce::SpinLock::ScopedLockType sl(lock); std::swap(oldEngine, engine); std::swap(oldEffects, effects); }
     oldEngine.reset(); oldEffects.reset();
     roms = found;
+    if (bank.empty() && !edited()) if (const auto file = loadFactorySounds(); file.isNotEmpty()) romText = "ROMs and factory sounds loaded (" + file + ")";
     if (getSampleRate() > 0) makeEngine();
   }
   ++revision;
@@ -449,8 +460,18 @@ void Processor::setStateInformation(const void* data, int size) {
   if (!xml || !xml->hasTagName("K4State")) return;
   auto decode = [&](const char* key) { juce::MemoryOutputStream o; juce::Base64::convertFromBase64(o, xml->getStringAttribute(key)); return o.getMemoryBlock(); };
   if (xml->hasAttribute("ccLinks")) linksFromText(xml->getStringAttribute("ccLinks"));
-  auto fresh = bank;
-  if (fresh.loadBytes(decode("bank")).singles == 64) { const juce::SpinLock::ScopedLockType sl(lock); bank = fresh; }
+  PatchBank fresh;                             // not on top of the factory sounds, so that what the project lacks stays empty
+  const bool complete = fresh.loadBytes(decode("bank")).singles == 64;
+  if (complete && fresh.empty() && !bank.empty()) {          // saved before any sounds were loaded: keep the factory sounds, unless a patch was edited
+    Patch saved = initPatch();
+    if (const auto mb = decode("patch"); mb.getSize() == saved.size()) std::memcpy(saved.data(), mb.getData(), saved.size());
+    if (saved == initPatch() && !xml->getBoolAttribute("multiMode")) {
+      auto* level = state.getParameter("output");
+      level->setValueNotifyingHost(level->convertTo0to1((float) xml->getDoubleAttribute("output")));
+      return;
+    }
+  }
+  if (complete) { const juce::SpinLock::ScopedLockType sl(lock); bank = fresh; }
   current = juce::jlimit(0, 63, xml->getIntAttribute("program"));
   auto* o = state.getParameter("output");
   o->setValueNotifyingHost(o->convertTo0to1((float) xml->getDoubleAttribute("output")));

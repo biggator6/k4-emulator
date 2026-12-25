@@ -128,6 +128,11 @@ void Panel::showMenu() {
   const auto safe = juce::Component::SafePointer<Panel>(this);
   juce::PopupMenu m, ccs, size;
   m.addItem("Load patches...", [safe] { if (safe) safe->loadPatches(); });
+  m.addItem("Load factory sounds", proc.romsLoaded(), false, [safe] {
+    if (!safe) return;
+    const auto file = safe->proc.loadFactorySounds();
+    safe->say(file.isEmpty() ? "No factory bank (.syx or .mid) in the ROM folder" : "Loaded " + file);
+  });
   m.addItem("Save bank...", [safe] { if (safe) safe->savePatches(); });
   m.addItem("ROM folder...", [safe] { if (safe) safe->chooseRoms(); });
   m.addSeparator();

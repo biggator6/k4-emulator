@@ -58,11 +58,42 @@ static void multisAndDrums(Processor& p, const PatchBank& expected, const juce::
   quiet(); p.setDrumValue(level1, drumKeyStart(0), 0); p.setDrumValue(level2, drumKeyStart(0), 0);
   check(level(M::noteOn(10, 36, 0.95f)) < 0.002f, "drum key settings work");
 
-  { Processor q; auto tmp = juce::File::createTempFile("syx");     // without multis and drums, those are left out of the file
-    q.savePatches(tmp); PatchBank b; auto n = b.load(tmp); check(n.singles == 64 && n.effects == 32 && n.multis == 0 && !b.haveDrums, "a bank without multis stays without");
-    q.setDrumValue(level1, drumKeyStart(3), 77); q.savePatches(tmp); PatchBank c; n = c.load(tmp);
-    check(n.drums == 1 && level1.get(c.drums.data() + drumKeyStart(3)) == 77 && n.effects == 32, "drums can be saved by themselves"); tmp.deleteFile(); }
+  { PatchBank q; auto n = PatchBank().loadBytes(q.toSysEx()); check(n.singles == 64 && n.effects == 32 && n.multis == 0 && n.drums == 0, "a bank without multis stays without");
+    level1.set(q.drums.data() + drumKeyStart(3), 77); q.haveDrums = true; PatchBank c; n = c.loadBytes(q.toSysEx());
+    check(n.drums == 1 && level1.get(c.drums.data() + drumKeyStart(3)) == 77 && n.effects == 32, "drums can be saved by themselves"); }
   p.loadPatches(bankFile); p.loadProgram(0); quiet();
+}
+static void factorySounds(const juce::File& roms, const juce::File& bankFile) {
+  const auto dir = juce::File::createTempFile("k4"); dir.createDirectory();
+  const juce::String first = [&] { PatchBank b; b.load(bankFile); return patchName(b.patches[0]); }();
+  juce::MemoryBlock empty;
+  { PatchBank b; check(b.loadFactory(dir).isEmpty() && b.empty(), "an empty folder has no factory sounds"); }
+  PatchBank other; for (auto& p : other.patches) setPatchName(p, "Other");
+  const auto write = [&](const char* name, const PatchBank& b) { const auto mb = b.toSysEx(); dir.getChildFile(name).replaceWithData(mb.getData(), mb.getSize()); };
+  write("a.syx", other);
+  { PatchBank b; check(b.loadFactory(dir) == "a.syx", "the only bank in the folder is used"); }
+  write("b.syx", other);
+  { PatchBank b; check(b.loadFactory(dir).isEmpty() && b.empty(), "with several unknown banks none is picked"); }
+  write("My factory set.syx", other);
+  { PatchBank b; check(b.loadFactory(dir) == "My factory set.syx", "a bank named factory is used"); }
+  { juce::ZipFile::Builder z; z.addFile(bankFile, 9, "x/sounds.syx"); juce::FileOutputStream os(dir.getChildFile("k4.zip")); z.writeToStream(os, nullptr); }
+  { PatchBank b; check(b.loadFactory(dir) == "sounds.syx" && patchName(b.patches[0]) == first && b.haveMultis && b.haveDrums, "the K4 factory bank is recognised, also in a zip"); }
+
+  // As in a music app: with ROMs and bank in one folder, a new instance starts with the factory sounds.
+  for (const auto& f : roms.findChildFiles(juce::File::findFiles, false, "*.bin;*.zip")) f.copyFileTo(dir.getChildFile(f.getFileName()));
+  Processor q; const auto before = q.romFolder(); q.setRomFolder(dir);
+  { Processor n; check(n.romsLoaded() && n.slotPatchName(0) == first && n.name() == first && !n.edited() && n.memory().haveMultis, "a new instance starts with the factory sounds");
+    n.setPlayConfigDetails(0, 2, 48000, 256); n.prepareToPlay(48000, 256); check(play(n, one(juce::MidiMessage::noteOn(1, 60, 1.0f)), 150) > 0.003f, "and plays them");
+    // A project with its own bank keeps it.
+    const auto syx = dir.getChildFile("a.syx"); n.loadPatches(syx); n.loadProgram(3); juce::MemoryBlock st; n.getStateInformation(st);
+    Processor r; r.setStateInformation(st.getData(), (int) st.getSize()); check(r.slotPatchName(0) == "Other" && r.program() == 3, "a saved project keeps its own bank"); }
+  dir.getChildFile("k4.zip").deleteFile();
+  for (const auto& f : dir.findChildFiles(juce::File::findFiles, false, "*.syx")) f.deleteFile();
+  { Processor e; const bool none = e.memory().empty(); e.getStateInformation(empty); check(none, "without a bank file it starts empty"); }
+  bankFile.copyFileTo(dir.getChildFile("factory.syx"));
+  { Processor e; e.setStateInformation(empty.getData(), (int) empty.getSize()); check(e.name() == first && e.program() == 0, "a project saved while empty gets the factory sounds"); }
+  q.setRomFolder(before);
+  dir.deleteRecursively();
 }
 static void midiLearn(Processor& p) {
   using M = juce::MidiMessage;
@@ -181,6 +212,7 @@ int main(int argc, char** argv) {
   juce::MessageManager::getInstance();
   const juce::File roms(argv[1]), bankFile(argv[2]);
   Processor p;
+  const auto usersFolder = p.romFolder();
   p.setPlayConfigDetails(0, 2, 48000, 256);
   if (!p.romsLoaded()) { p.prepareToPlay(48000, 256); check(play(p, one(juce::MidiMessage::noteOn(1, 60, 1.0f)), 20) == 0.0f, "silent without ROMs"); }
   p.setRomFolder(roms); check(p.romsLoaded(), "ROMs found: " + p.romMessage());
@@ -245,7 +277,7 @@ int main(int argc, char** argv) {
   }
   check(fine && heard, "all 16 effects sound and stay in range");
   multisAndDrums(p, expected, bankFile);
-  midiLearn(p); window(p);
+  midiLearn(p); window(p); factorySounds(roms, bankFile);
   p.loadPatches(bankFile);
 
   if (argc > 5) {
@@ -259,6 +291,7 @@ int main(int argc, char** argv) {
     for (int i = 0; i < len; ++i) for (int c = 0; c < 2; ++c) { const float x = out.getSample(c, i); o.write((const char*) &x, 4); }
   }
   if (argc > 6) pictures(p, juce::File(argv[6]));
+  if (usersFolder.isDirectory()) p.setRomFolder(usersFolder);   // the test must not change the plugin's settings
   std::cout << (failures ? "FAILED" : "all passed") << std::endl;
   return failures != 0;
 }

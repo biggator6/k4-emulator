@@ -41,6 +41,7 @@ class Processor : public juce::AudioProcessor, private juce::Timer {
   juce::String slotMultiName(int i) const { return patchName(bank.multis[(size_t) i].data()); }
   PatchBank::Found loadPatches(const juce::File&);
   bool savePatches(const juce::File&) const;
+  juce::String loadFactorySounds();            // from the ROM folder; returns the file's name, empty if there is none
   Patch editedPatch() const;
   EffectPatch editedEffect() const;
   int fieldValue(size_t i) const { return juce::roundToInt(raw[i]->load()); }
