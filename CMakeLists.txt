@@ -4,7 +4,11 @@ set(CMAKE_OSX_ARCHITECTURES "arm64;x86_64" CACHE STRING "Universal build")
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
   set(CMAKE_BUILD_TYPE Release)
 endif()
-project(K4Emulation VERSION 0.4.1 LANGUAGES C CXX)
+project(K4Emulation VERSION 0.4.2 LANGUAGES C CXX)
+if(MSVC)
+  set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")   # no separate Visual C++ runtime needed
+  add_compile_options(/utf-8 /permissive-)
+endif()
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
@@ -28,8 +32,8 @@ endif()
 set(K4_WINDOW Source/PluginEditor.cpp Source/Controls.cpp Source/Views.cpp Source/Pages.cpp)
 juce_add_plugin(K4Emulation
   PRODUCT_NAME "K4 Emulation"
-  COMPANY_NAME "K4Emulation"
-  BUNDLE_ID com.k4emulation.synth
+  COMPANY_NAME "Gato Gordo Labs"
+  BUNDLE_ID com.gatogordolabs.k4emulation
   PLUGIN_MANUFACTURER_CODE K4em
   PLUGIN_CODE K4s1
   IS_SYNTH TRUE

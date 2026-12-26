@@ -25,7 +25,7 @@ void searchZip(juce::ZipFile& zip, const std::function<void(const juce::MemoryBl
     std::unique_ptr<juce::InputStream> in(zip.createStreamForEntry(i));
     if (!in) continue;
     juce::MemoryBlock mb;
-    in->readIntoMemoryBlock(mb, (ssize_t) size);
+    in->readIntoMemoryBlock(mb, (juce::pointer_sized_int) size);
     if (nested) { juce::MemoryInputStream inner(mb, false); juce::ZipFile innerZip(inner); searchZip(innerZip, consider, nestedLevels - 1); }
     else consider(mb);
   }

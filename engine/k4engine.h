@@ -161,7 +161,7 @@ struct Part : Curves {
     int a = 64 - ks0, k = sg(patch[20]);
     int adj = (2 * std::abs(a) << 8) * (std::abs(k) * 5) >> 16;
     int mul = (a < 0) != (k < 0) ? 256 + adj : 256 - adj;
-    int t = int((long(W(0x9cda + 2 * patch[18])) * mul >> 8 & 0xffff) >> 2);
+    int t = int((int64_t(W(0x9cda + 2 * patch[18])) * mul >> 8 & 0xffff) >> 2);
     bendInc = t ? 0xffff / t : 0; vibLfo.rampInc = bendInc >> 1;
     bending = vibLfo.rampInc != 0; bendPhase = 0;
     if (bending) { vibLfo.phase = vibLfo.ramp = 0; vibLfo.full = false; vibLfo.out = 0x80; } else vibLfo.full = true;
@@ -284,9 +284,9 @@ class Engine : private Curves {
  private:
   using Src = Part::Src; using Fil = Part::Fil;
   struct Voice { bool held = false, drum = false, paired = false; int part = 0, pair = 0, note = 0, vel[2]{}, ks[2]{}, fvel = 0, fks = 0, delay[2]{}, lag = 0; bool on[2]{};
-      int cut = 0, target = 0, step = 0; long age = 0; };
+      int cut = 0, target = 0, step = 0; int64_t age = 0; };
   double fs, tickPos = 0;
-  long clock = 0;
+  int64_t clock = 0;
   int tickNo = 0, drumVolume = 0;
   Part part[kParts];
   std::array<uint8_t, kDrumBytes> drums{};
@@ -321,11 +321,11 @@ class Engine : private Curves {
 
   // ---- voices -------------------------------------------------------------------------------------------
   int allocate(int n) {
-    int best = 0; long score = -1;
+    int best = 0; int64_t score = -1;
     for (int v = 0; v + n <= 16; v += n) {
-      bool held = false, ringing = false; long age = 0;
+      bool held = false, ringing = false; int64_t age = 0;
       for (int k = 0; k < n; k++) { held |= voice[v + k].held; ringing |= chips.active(2 * (v + k)) || chips.active(2 * (v + k) + 1); age = std::max(age, voice[v + k].age); }
-      long sc = (held ? 0 : ringing ? 1L << 40 : 2L << 40) + (1L << 39) - age;
+      int64_t sc = (held ? 0 : ringing ? int64_t(1) << 40 : int64_t(2) << 40) + (int64_t(1) << 39) - age;
       if (sc > score) { score = sc; best = v; }
     }
     if (n == 1) {                                                          // taking one voice of a two-voice note ends that note

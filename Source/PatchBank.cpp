@@ -115,7 +115,7 @@ juce::String PatchBank::loadFactory(const juce::File& folder) {
           const auto* e = zip.getEntry(i);
           const juce::String name = e->filename.fromLastOccurrenceOf("/", false, false);
           if (e->uncompressedSize > largest || !(name.endsWithIgnoreCase(".syx") || name.endsWithIgnoreCase(".mid") || name.endsWithIgnoreCase(".midi"))) continue;
-          if (std::unique_ptr<juce::InputStream> in(zip.createStreamForEntry(i)); in) { mb.reset(); in->readIntoMemoryBlock(mb, (ssize_t) largest); consider(mb, name); }
+          if (std::unique_ptr<juce::InputStream> in(zip.createStreamForEntry(i)); in) { mb.reset(); in->readIntoMemoryBlock(mb, (juce::pointer_sized_int) largest); consider(mb, name); }
         }
       }
     }

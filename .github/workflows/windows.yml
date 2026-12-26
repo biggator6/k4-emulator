@@ -1,0 +1,40 @@
+# Builds the Windows VST3 and standalone app and checks that the plugin loads and runs.
+# There are no ROMs here, so this can't check the sound.
+name: Windows build
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: cmake -B build -A x64
+      - name: Build
+        run: cmake --build build --config Release --parallel
+      - name: Validate the VST3
+        shell: pwsh
+        run: |
+          Invoke-WebRequest https://github.com/Tracktion/pluginval/releases/download/v1.0.4/pluginval_Windows.zip -OutFile pluginval.zip
+          Expand-Archive pluginval.zip -DestinationPath pluginval
+          $plugin = Resolve-Path "build/K4Emulation_artefacts/Release/VST3/K4 Emulation.vst3"
+          $check = Start-Process pluginval/pluginval.exe -ArgumentList '--strictness-level', '8', '--validate', "`"$plugin`"" -Wait -PassThru -NoNewWindow
+          exit $check.ExitCode
+      - name: Collect the files
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory package | Out-Null
+          Copy-Item -Recurse "build/K4Emulation_artefacts/Release/VST3/K4 Emulation.vst3" package/
+          Copy-Item "build/K4Emulation_artefacts/Release/Standalone/K4 Emulation.exe" package/
+          Copy-Item README.md, LICENSE package/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: K4-Emulation-Windows
+          path: package
+          if-no-files-found: error
