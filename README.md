@@ -18,6 +18,15 @@ The plugin makes no sound without four files from a K4 or K4r:
 These files are Kawai's copyrighted work, so they are not in this repository and I can't supply them. The same goes for Kawai's
 factory patches, which are optional: with them the plugin starts with the K4's original sounds.
 
+### Optional: XD-5 waves
+
+The Kawai XD-5 is a drum module that stores its samples in the same way as the K4. If its wave ROM **KP021** (512 KB) is in your ROM
+folder, the plugin adds a second set of 83 waves for singles and drums: 38 single cycles and 45 samples.
+
+This is not an XD-5 emulation. The XD-5's own list of 256 waves is in its firmware, which this project does not have, so the order,
+loops and tuning are ours. The known image of the second chip, KP020, is a faulty read, so many of the XD-5's sounds are missing and
+most of the others play in 8 bits. If KP020 is there too, the first sample plays in 16 bits. Only these known images are recognised.
+
 ## What it does
 
 - All four sources, both filters, and the vibrato, auto bend, LFO and velocity settings of a K4 single
@@ -77,6 +86,9 @@ The VST3 and the standalone app also build on Linux in the same way, but they ar
 The tabs above the list switch between singles, multis and drums. Changes to a patch are kept with your project. **Store** keeps
 them in the bank, **Revert** discards them, and **Menu > Save bank...** writes the whole bank as SysEx.
 
+Patches and drum keys that use XD-5 waves are saved in the same banks, marked by a bit that the K4 leaves unused. A real K4 can't play
+those waves.
+
 As on the K4, patches share 32 effects, so storing a changed effect changes it for every patch that uses it. In the same way,
 storing a single changes it in every multi that uses it.
 
@@ -89,7 +101,7 @@ A multi plays up to eight singles, each with its own MIDI channel, key zone, vel
 - Drag a knob up or down, or click its number to type a value. Double-click resets it. Right-click opens a menu.
 - Click a source card to edit that source below it.
 - Drag the points of the envelopes, the filter curve, and the key zones of a multi.
-- Click a wave picture to choose from all 256 waves.
+- Click a wave picture to choose from all 256 waves. With the XD-5 file, the buttons below the pictures switch between the two sets.
 - On the drum page, click a pad to hear and edit that key.
 - Settings that the current source mode or effect does not use are greyed out.
 - Drag the corner, or use **Menu > Window size**, to resize.

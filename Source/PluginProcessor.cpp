@@ -7,12 +7,16 @@ static juce::AudioProcessorValueTreeState::ParameterLayout layout() {
   l.add(std::make_unique<juce::AudioParameterFloat>(juce::ParameterID{"output", 1}, "Output level", juce::NormalisableRange<float>(-40, 12, 0.1f), 0.0f,
                                                     juce::AudioParameterFloatAttributes().withLabel("dB")));
   const auto start = initPatch();
-  for (auto& f : fields()) {
+  const auto add = [&](const Field& f, int version) {
     const Field* p = &f;
-    l.add(std::make_unique<juce::AudioParameterInt>(juce::ParameterID{f.id, 1}, f.fullName(), f.low, f.high, f.group == "fx" ? (f.id == "fxPan" ? 7 : 0) : f.get(start),
+    l.add(std::make_unique<juce::AudioParameterInt>(juce::ParameterID{f.id, version}, f.fullName(), f.low, f.high, f.group == "fx" ? (f.id == "fxPan" ? 7 : 0) : f.get(start),
         juce::AudioParameterIntAttributes().withStringFromValueFunction([p](int v, int) { return p->text(v); })
                                            .withValueFromStringFunction([p](const juce::String& s) { return p->parse(s); })));
-  }
+  };
+  // Parameters that came later go last, with a higher version, so that automation in existing projects keeps its place.
+  const auto isNew = [](const Field& f) { return f.id.endsWith("Set"); };
+  for (auto& f : fields()) if (!isNew(f)) add(f, 1);
+  for (auto& f : fields()) if (isNew(f)) add(f, 2);
   return l;
 }
 
@@ -138,6 +142,18 @@ void Processor::linksFromText(const juce::String& s) {
   std::swap(links, l);
 }
 void Processor::keepLinksForNewProjects() const { juce::PropertiesFile p(settingsOptions()); p.setValue("ccLinks", linksToText()); p.save(); }
+int Processor::drumWave(int key, int source) const {
+  const auto* k = bank.drums.data() + drumKeyStart(key);
+  return k4::waveNumber(k[source], k[2 + source]);
+}
+bool Processor::missesXd5(int drumKey) const {
+  if (!roms || roms->hasXd5()) return false;
+  const auto silent = [](int wave) { return k4::isXd5(wave) && !(k4::isCycle(wave) && k4::xd5Page(wave) & k4::xd5::kInK4); };
+  if (drumKey >= 0) return silent(drumWave(drumKey, 0)) || silent(drumWave(drumKey, 1));
+  const auto p = editedPatch();
+  for (size_t i = 0; i < 4; ++i) if (silent(k4::waveNumber(p[34 + i], p[38 + i]))) return true;
+  return false;
+}
 bool Processor::moveLinked(int cc, int v) {
   bool used = false;
   for (auto& l : links) {

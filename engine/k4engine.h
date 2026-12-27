@@ -4,8 +4,18 @@
 #include <array>
 #include <cstring>
 #include "k4chips.h"
+#include "k4xd5.h"
 namespace k4 {
 constexpr int kPatchBytes = 131;
+
+// Wave numbers: 0-255 are the K4's (96 single cycles, 160 samples), then come those of the XD-5 set. In patches and drums a second
+// bit next to the wave's top bit selects the XD-5 set; a K4 always leaves it 0.
+constexpr int kK4Cycles = 96, kK4Waves = 256, kAllWaves = kK4Waves + xd5::kCount;
+constexpr bool isXd5(int wave) { return wave >= kK4Waves; }
+constexpr bool isCycle(int wave) { return isXd5(wave) ? wave - kK4Waves < int(xd5::kCycles.size()) : wave < kK4Cycles; }
+constexpr int waveNumber(int high, int low) { const int w = (high & 1) << 7 | (low & 127); return high & 2 ? kK4Waves + std::min(w, xd5::kCount - 1) : w; }
+constexpr const xd5::Sample& xd5Sample(int wave) { return xd5::kSamples[size_t(wave - kK4Waves) - xd5::kCycles.size()]; }
+constexpr int xd5Page(int wave) { return xd5::kCycles[size_t(wave - kK4Waves)]; }
 
 // Read access to the firmware's tables, and the arithmetic that goes with them.
 struct Curves {
@@ -36,19 +46,22 @@ struct Curves {
 inline std::vector<std::pair<float, float>> waveShape(const std::vector<uint8_t>& firmware, const WaveRoms& w, int wave, int points) {
   Curves t; t.rom = &firmware;
   std::vector<std::pair<float, float>> out((size_t) points);
-  auto sample = [&w](long a, bool eight) { a &= 0x7ffff; return eight ? w.r8[(size_t) a] / 128.0f : w.r16[(size_t) a] / 32768.0f; };
+  const bool fromXd5 = isXd5(wave) && !(isCycle(wave) && xd5Page(wave) & xd5::kInK4);
+  auto sample = [&w, fromXd5](long a, bool eight) { a &= 0x7ffff; return fromXd5 ? w.xd5[(size_t) a] / 32768.0f : eight ? w.r8[(size_t) a] / 128.0f : w.r16[(size_t) a] / 32768.0f; };
   float peak = 0.01f;
-  if (wave < 96) {
-    const int a = 0xb9ba + 3 * wave;
-    const long base = (t.T(a + 1) & 7L) << 16 | long(t.T(a + 2) + 1) << 8;
-    const bool eight = t.T(a) & 8;
+  const bool xd = isXd5(wave), shared = xd && isCycle(wave) && xd5Page(wave) & xd5::kInK4;
+  if (xd && !shared && w.xd5.empty()) return {};
+  if (isCycle(wave)) {
+    const int a = 0xb9ba + 3 * (xd ? 0 : wave);
+    const long base = xd ? (xd5Page(wave) & 0x7ffL) << 8 : (t.T(a + 1) & 7L) << 16 | long(t.T(a + 2) + 1) << 8;
+    const bool eight = !xd && t.T(a) & 8;
     for (int i = 0; i < points; i++) {
       const int j = i * 512 / points;
       const float x = j < 256 ? sample(base + j, eight) : j == 256 ? 0 : -sample(base + 512 - j, eight);
       out[(size_t) i] = {x, x}; peak = std::max(peak, std::fabs(x));
     }
   } else {
-    const auto z = t.zone(wave - 96, 0xf00);
+    const auto z = xd ? Curves::Zone{0, 0, xd5Sample(wave).start, xd5Sample(wave).loop, xd5Sample(wave).end, 0} : t.zone(wave - kK4Cycles, 0xf00);
     const long bank = (z.bank & 7L) << 16, length = std::max(1, std::abs(z.end - z.start)), dir = z.end < z.start ? -1 : 1;
     for (int i = 0; i < points; i++) {
       float lo = 1, hi = -1;
@@ -94,7 +107,7 @@ struct Part : Curves {
     volPatch = T(0xabcb + (p[10] & 127)); section = hi(T(0xac30 + setup.level), T(0xabcb + setup.volume));
     for (int i = 0; i < 4; i++) {
       Src& s = src[i];
-      s.wave = (p[34 + i] & 1) << 7 | (p[38 + i] & 127);
+      s.wave = waveNumber(p[34 + i], p[38 + i]);
       s.ksCurve = p[34 + i] >> 4 & 7; s.velCurve = p[54 + i] >> 2 & 7; s.press = p[54 + i] & 1; s.vib = p[54 + i] >> 1 & 1;
       s.track = p[42 + i] >> 6 & 1; s.coarse = ((p[42 + i] & 63) << 6) - 0x600 + (setup.transpose << 6); s.fixed = ((p[46 + i] + 12) & 127) << 6;
       s.fine = curve(0xadf9, p[50 + i]) + setup.tune - 50;
@@ -256,7 +269,7 @@ class Engine : private Curves {
     const int depth = curve(0xac95, std::min<int>(drums[2], 100)), curved = T(0x987c + (vel >> 1)) & 127;
     const int byVel = 127 - hi(std::abs(depth), depth < 0 ? curved : 127 - curved);
     for (int s = 0; s < 2; s++) {
-      const int wave = (d[s] & 1) << 7 | (d[2 + s] & 127), t = int(d[6 + s]) - 50;
+      const int wave = waveNumber(d[s], d[2 + s]), t = int(d[6 + s]) - 50;
       int p = 0xf00 + 16 * t + (t < 0 ? 15 : 0);
       while (p < 0) p += 768;
       uint16_t* r = chips.osc[2 * v + s];
@@ -346,7 +359,7 @@ class Engine : private Curves {
   }
   int pitchWord(int v, int s) const { return waveWord(part[voice[v].part].src[2 * voice[v].pair + s].wave, pitchIndex(v, s), zones[v][s]); }
   int waveWord(int wave, int p, int key) const {
-    if (wave >= 96) return pcmPitch(p, key);
+    if (!isCycle(wave)) return pcmPitch(isXd5(wave) ? std::max(0, p + xd5::kKeyShift + xd5Sample(wave).tune) : p, key);
     int o = p / 768, i = p % 768 + 0x4c; if (i >= 768) i -= 768;
     int w = W(0xa3e4 + 2 * i) - 0x2000; if (i < 0x4c) w += 0x1000;
     return (w + (o << 12)) & 0xffff;
@@ -377,11 +390,17 @@ class Engine : private Curves {
   int startWave(int v, int s, int wave, int p) {
     uint16_t* r = chips.osc[2 * v + s];
     int type;
-    if (wave < 96) {
+    if (isXd5(wave) && isCycle(wave)) {                                    // one table for all octaves
+      const int page = xd5Page(wave);
+      type = 2; r[0] = uint16_t((page >> 8 & 7) | (page & xd5::kInK4 ? 0 : Chips::kXd5)); r[8] = r[10] = uint16_t((page & 255) << 8); r[11] = r[8] + 256;
+    } else if (isXd5(wave)) {
+      const auto& x = xd5Sample(wave);
+      type = 0; r[0] = uint16_t(x.start >> 16 | Chips::kXd5); r[8] = uint16_t(x.start); r[10] = uint16_t(x.loop); r[11] = uint16_t(x.end); zones[v][s] = 60 | 128;
+    } else if (wave < kK4Cycles) {
       const int a = 0xb9ba + 3 * wave, o = std::clamp(p / 768 - 1, 0, 7);
       type = T(a); r[0] = T(a + 1); r[8] = r[10] = (T(a + 2) + o) << 8; r[11] = r[8] + 256;
     } else {
-      const Zone z = zone(wave - 96, p);
+      const Zone z = zone(wave - kK4Cycles, p);
       type = z.type; r[0] = z.bank; r[8] = z.start; r[10] = z.loop; r[11] = z.end; zones[v][s] = z.key;
     }
     r[1] = waveWord(wave, p, zones[v][s]);

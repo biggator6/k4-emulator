@@ -14,11 +14,12 @@ juce::Path Waves::path(int wave, juce::Rectangle<float> r) {
   if (roms != seen) { seen = roms; for (auto& s : shapes) s.clear(); }
   juce::Path p;
   if (!roms) return p;
-  auto& s = shapes[(size_t) wave & 255];
+  auto& s = shapes[(size_t) juce::jlimit(0, k4::kAllWaves - 1, wave)];
   if (s.empty()) s = k4::waveShape(roms->firmware, roms->waves, wave, 160);
+  if (s.empty()) return p;                     // an XD-5 wave without its ROM
   const auto x = [&](size_t i) { return r.getX() + r.getWidth() * (float) i / (float) (s.size() - 1); };
   const auto y = [&](float v) { return r.getCentreY() - v * r.getHeight() / 2; };
-  if (wave < 96) { for (size_t i = 0; i < s.size(); ++i) { if (i) p.lineTo(x(i), y(s[i].first)); else p.startNewSubPath(x(i), y(s[i].first)); } return p; }
+  if (k4::isCycle(wave)) { for (size_t i = 0; i < s.size(); ++i) { if (i) p.lineTo(x(i), y(s[i].first)); else p.startNewSubPath(x(i), y(s[i].first)); } return p; }
   for (size_t i = 0; i < s.size(); ++i) { if (i) p.lineTo(x(i), y(s[i].second)); else p.startNewSubPath(x(i), y(s[i].second)); }   // a sample: its outline
   for (size_t i = s.size(); i-- > 0;) p.lineTo(x(i), y(s[i].first));
   p.closeSubPath();
@@ -27,28 +28,37 @@ juce::Path Waves::path(int wave, juce::Rectangle<float> r) {
 static void drawWave(juce::Graphics& g, Waves& waves, int wave, juce::Rectangle<float> r, juce::Colour c, float width) {
   const auto p = waves.path(wave, r);
   g.setColour(c);
-  if (wave >= 96) { g.setColour(c.withMultipliedAlpha(0.75f)); g.fillPath(p); g.setColour(c); g.strokePath(p, juce::PathStrokeType(0.6f)); }
+  if (!k4::isCycle(wave)) { g.setColour(c.withMultipliedAlpha(0.75f)); g.fillPath(p); g.setColour(c); g.strokePath(p, juce::PathStrokeType(0.6f)); }
   else g.strokePath(p, juce::PathStrokeType(width, juce::PathStrokeType::curved));
 }
 
 class WaveBrowser : public juce::Component {
  public:
-  WaveBrowser(Waves& w, Binding b, juce::Colour c) : waves(w), wave(std::move(b)), colour(c) { setSize(16 * cw + 12, 16 * ch + 58); }
+  WaveBrowser(Waves& w, Binding b, juce::Colour c) : waves(w), wave(std::move(b)), colour(c) {
+    const bool xd = waves.hasXd5();
+    for (auto* t : {&k4Tab, &xdTab}) { t->setClickingTogglesState(false); t->setColour(juce::TextButton::buttonOnColourId, colour); if (xd) addAndMakeVisible(t); }
+    k4Tab.setConnectedEdges(juce::Button::ConnectedOnRight); xdTab.setConnectedEdges(juce::Button::ConnectedOnLeft);
+    k4Tab.onClick = [this] { show(0); }; xdTab.onClick = [this] { show(k4::kK4Waves); };
+    setSize(16 * cw + 12, 16 * ch + 58);
+    k4Tab.setBounds(getWidth() - 146, getHeight() - 26, 70, 21); xdTab.setBounds(getWidth() - 76, getHeight() - 26, 70, 21);
+    show(xd && k4::isXd5(wave.get()) ? k4::kK4Waves : 0);
+  }
   void paint(juce::Graphics& g) override {
     g.setFont(juce::FontOptions(14.0f, juce::Font::bold)); g.setColour(text);
     const int now = wave.get(), at = over >= 0 ? over : now;
-    g.drawText(wave.title + " " + juce::String(at + 1), 8, 4, 260, 22, juce::Justification::centredLeft);
+    g.drawText(wave.title + " " + waveText(at), 8, 4, 260, 22, juce::Justification::centredLeft);
     g.setFont(juce::FontOptions(13.0f)); g.setColour(dim);
-    g.drawText(at < 96 ? "Single-cycle wave" : "Sample", 268, 4, 160, 22, juce::Justification::centredLeft);
+    g.drawText(k4::isCycle(at) ? "Single-cycle wave" : "Sample", 268, 4, 160, 22, juce::Justification::centredLeft);
     g.drawText("Click to try, click outside to close", getWidth() - 288, 4, 280, 22, juce::Justification::centredRight);
-    for (int i = 0; i < 256; ++i) {
-      const auto r = cell(i).reduced(1.5f);
+    for (int i = first; i < first + count(); ++i) {
+      const auto r = cell(i - first).reduced(1.5f);
       g.setColour(i == now ? colour : i == over ? line : well); g.fillRoundedRectangle(r, 3);
       drawWave(g, waves, i, r.reduced(4, 5).withTrimmedTop(6), i == now ? back : i == over ? text : colour.withMultipliedAlpha(0.85f), 1.2f);
-      g.setColour(i == now ? back : dim); g.setFont(juce::FontOptions(9.5f)); g.drawText(juce::String(i + 1), r.withHeight(11).withTrimmedLeft(3), juce::Justification::centredLeft);
+      g.setColour(i == now ? back : dim); g.setFont(juce::FontOptions(9.5f)); g.drawText(juce::String(i - first + 1), r.withHeight(11).withTrimmedLeft(3), juce::Justification::centredLeft);
     }
+    const int cycles = first ? (int) k4::xd5::kCycles.size() : k4::kK4Cycles;
     g.setFont(juce::FontOptions(13.0f)); g.setColour(dim);
-    g.drawText("1-96 are single cycles, 97-256 are samples", 8, getHeight() - 25, 400, 20, juce::Justification::centredLeft);
+    g.drawText("1-" + juce::String(cycles) + " are single cycles, " + juce::String(cycles + 1) + "-" + juce::String(count()) + " are samples", 8, getHeight() - 25, 400, 20, juce::Justification::centredLeft);
   }
   void mouseMove(const juce::MouseEvent& e) override { const int i = at(e.position); if (i != over) { over = i; repaint(); } }
   void mouseExit(const juce::MouseEvent&) override { over = -1; repaint(); }
@@ -56,14 +66,21 @@ class WaveBrowser : public juce::Component {
  private:
   static constexpr int cw = 48, ch = 31;
   static juce::Rectangle<float> cell(int i) { return {6.0f + (float) (i % 16 * cw), 30.0f + (float) (i / 16 * ch), (float) cw, (float) ch}; }
-  static int at(juce::Point<float> p) {
-    const int x = (int) std::floor((p.x - 6) / cw), y = (int) std::floor((p.y - 30) / ch);
-    return x < 0 || y < 0 || x > 15 || y > 15 ? -1 : y * 16 + x;
+  int count() const { return first ? k4::xd5::kCount : k4::kK4Waves; }
+  int at(juce::Point<float> p) const {
+    const int x = (int) std::floor((p.x - 6) / cw), y = (int) std::floor((p.y - 30) / ch), i = y * 16 + x;
+    return x < 0 || y < 0 || x > 15 || i >= count() ? -1 : first + i;
+  }
+  void show(int firstWave) {
+    first = firstWave; over = -1;
+    k4Tab.setToggleState(!first, juce::dontSendNotification); xdTab.setToggleState(first > 0, juce::dontSendNotification);
+    repaint();
   }
   Waves& waves;
   Binding wave;
   juce::Colour colour;
-  int over = -1;
+  juce::TextButton k4Tab{"K4"}, xdTab{"XD-5"};
+  int over = -1, first = 0;                    // first: the first wave of the set that is shown
 };
 
 WaveView::WaveView(Waves& w, Binding b, juce::Colour c) : waves(w), wave(std::move(b)), colour(c) {

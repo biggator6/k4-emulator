@@ -7,7 +7,7 @@
 #include <cstdint>
 #include <vector>
 namespace k4 {
-struct WaveRoms { std::vector<int8_t> r8; std::vector<int16_t> r16; };   // 512K samples each
+struct WaveRoms { std::vector<int8_t> r8; std::vector<int16_t> r16, xd5; };   // 512K samples each; xd5 may be empty
 
 struct ChipTuning {               // everything here is a guess that recordings should replace
   double attackMin = 0.002;       // seconds, fastest attack
@@ -24,6 +24,7 @@ class Chips {
   uint16_t flt[16][8]{};          // registers of each filter
   double bus[8]{};                // what the last render() sent to each submix
   ChipTuning tune;
+  static constexpr int kXd5 = 0x100;   // in register 0: play from the XD-5 set; not a bit of the real chip
   Chips(const WaveRoms& w, double sampleRate) : rom(&w), fs(sampleRate) { retune(); }
   void retune() {
     for (int i = 1; i < 256; i++) rate[i] = std::pow(2, (i - 255) / tune.rateStep);
@@ -80,8 +81,9 @@ class Chips {
     else if ((o.env *= fall(r[3] & 255)) < 2e-5) { o.stage = 0; return 0; }
     const double step = std::ldexp((r[1] & 0xfff) / 4096.0, (r[1] >> 12) - 9) * 187500 / fs;
     const long bank = (r[0] & 7L) << 16;
-    const bool eight = r[0] & 0x800;
-    auto smp = [&](long a) { a = (a | 0) & 0x7ffff; return eight ? rom->r8[a] / 128.0 : rom->r16[a] / 32768.0; };
+    const bool eight = r[0] & 0x800, xd = r[0] & kXd5;
+    if (xd && rom->xd5.empty()) return 0;
+    auto smp = [&](long a) { a = (a | 0) & 0x7ffff; return xd ? rom->xd5[a] / 32768.0 : eight ? rom->r8[a] / 128.0 : rom->r16[a] / 32768.0; };
     double s;
     if (r[2] & 2) {                                                       // cyclic: half a cycle, then its mirror image
       if (o.start) { o.pos = 0; o.start = false; }

@@ -167,7 +167,7 @@ void Panel::controlMenu(Control& c) {
 // ---- browser ----
 juce::String Panel::rowName(int row) const {
   if (page != drums) return page == multis ? proc.slotMultiName(row) : proc.slotPatchName(row);
-  const auto wave = [&](size_t source) { return drumKeyFields()[1 + 4 * source].text(proc.drumValue(drumKeyFields()[1 + 4 * source], drumKeyStart(row))); };
+  const auto wave = [&](int source) { return waveText(proc.drumWave(row, source)); };
   return "Waves " + wave(0) + " + " + wave(1);
 }
 int Panel::currentRow() const { return page == drums ? drumPage.key() : proc.multiMode() ? proc.multiProgram() : proc.program(); }
@@ -244,6 +244,7 @@ void Panel::refresh() {
     const auto t = Target::parse(waiting);
     s = t ? "Move a knob or slider on your controller for " + targetTitle(*t) : juce::String("Click a control, then move your MIDI controller. Right-click removes a link.");
   } else if (!proc.romsLoaded()) s = proc.romMessage();
+  else if (page != multis && proc.missesXd5(page == drums ? drumPage.key() : -1)) s = "This sound uses XD-5 waves. Put the XD-5 wave ROM KP021 in the ROM folder to hear them.";
   if (sayTicks == 0 || waiting.isNotEmpty()) {
     status.setText(s, juce::dontSendNotification);
     status.setColour(juce::Label::textColourId, learning ? colours::learn : warn);

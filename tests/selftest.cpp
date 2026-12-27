@@ -63,6 +63,40 @@ static void multisAndDrums(Processor& p, const PatchBank& expected, const juce::
     check(n.drums == 1 && level1.get(c.drums.data() + drumKeyStart(3)) == 77 && n.effects == 32, "drums can be saved by themselves"); }
   p.loadPatches(bankFile); p.loadProgram(0); quiet();
 }
+// The XD-5 set, with or without its files in the ROM folder.
+static void xd5Waves(Processor& p) {
+  using M = juce::MidiMessage;
+  const bool have = p.romSet()->hasXd5();
+  const auto before = p.memory();
+  auto set = [&](const char* id, int v) { auto* q = p.state.getParameter(id); q->setValueNotifyingHost(q->convertTo0to1((float) v)); };
+  auto quiet = [&] { for (int c : {1, 10}) play(p, one(M::allNotesOff(c)), 1); play(p, {}, 700); };
+  p.loadProgram(0); quiet();
+  { const auto init = initPatch(); p.setName("XD"); for (auto& f : fields()) if (f.group != "fx" && f.id != "effect") set(f.id.toRawUTF8(), f.get(init)); }
+  const auto wave = bindWave(p, bindParameter(p, "s1Wave"), bindParameter(p, "s1Set"));
+  wave.change(255); check(wave.get() == 255 && wave.show(255) == "256" && !p.missesXd5(-1), "the last K4 wave can be chosen");
+  wave.change(256); check(wave.get() == (have ? 256 : 255), have ? "the XD-5 waves follow it" : "without XD-5 files the list ends there");
+  int sounding = 0, shared = 0, drumsSounding = 0;
+  auto& w1 = find(drumKeyFields(), "wave1"); auto& s1 = find(drumKeyFields(), "set1"); auto& l1 = find(drumKeyFields(), "level1"); auto& l2 = find(drumKeyFields(), "level2");
+  const int gap = have ? 60 : 250;             // long enough that the tail of an effect is not taken for a silent wave
+  set("s1Set", 1); set("s1Release", 0); p.setDrumValue(l1, drumKeyStart(0), 100); p.setDrumValue(l2, drumKeyStart(0), 0); p.setDrumValue(s1, drumKeyStart(0), 1);
+  const int drumChannel = (p.memory().drums[0] & 15) + 1;
+  for (int i = 0; i < k4::xd5::kCount; ++i) {
+    set("s1Wave", i); shared += !p.missesXd5(-1);
+    sounding += play(p, one(M::noteOn(1, 60, 1.0f)), 12) > 0.01f; play(p, one(M::noteOff(1, 60)), gap);
+    p.setDrumValue(w1, drumKeyStart(0), i);
+    drumsSounding += play(p, one(M::noteOn(drumChannel, 36, 1.0f)), 12) > 0.01f; play(p, one(M::noteOff(drumChannel, 36)), gap);
+  }
+  const int expected = have ? k4::xd5::kCount : 9;             // nine waves are in the K4's ROMs too
+  check(sounding == expected && drumsSounding == expected && shared == expected, "XD-5 waves that sound: " + juce::String(sounding) + " in singles, " + juce::String(drumsSounding) + " in drums, of " + juce::String(expected));
+  set("s1Wave", 40); p.storeProgram();
+  juce::MemoryBlock st; p.getStateInformation(st);
+  { Processor q; q.setStateInformation(st.getData(), (int) st.getSize());
+    check(q.editedPatch() == p.editedPatch() && q.drumWave(0, 0) == 256 + 82 && q.fieldValue((size_t) Target::parse("s1Set")->index) == 1, "XD-5 waves survive save and reload"); }
+  auto tmp = juce::File::createTempFile("syx"); p.savePatches(tmp);
+  { PatchBank b; b.load(tmp); check(k4::waveNumber(b.patches[0][34], b.patches[0][38]) == 296 && k4::waveNumber(b.drums[drumKeyStart(0)], b.drums[drumKeyStart(0) + 2]) == 256 + 82, "and in a saved bank"); }
+  const auto mb = before.toSysEx(); tmp.replaceWithData(mb.getData(), mb.getSize()); p.loadPatches(tmp); tmp.deleteFile(); quiet();
+  check(p.editedPatch() == before.patches[0] && p.memory().drums == before.drums, "K4 sounds come back unchanged");
+}
 static void factorySounds(const juce::File& roms, const juce::File& bankFile) {
   const auto dir = juce::File::createTempFile("k4"); dir.createDirectory();
   const juce::String first = [&] { PatchBank b; b.load(bankFile); return patchName(b.patches[0]); }();
@@ -203,7 +237,7 @@ static void pictures(Processor& p, const juce::File& png) {
   p.learn("f1Cutoff"); play(p, one(juce::MidiMessage::controllerEvent(1, 74, 64)), 1); wait();
   p.learn("f1Res"); play(p, one(juce::MidiMessage::controllerEvent(1, 71, 32)), 1); wait();
   p.loadProgram(17); click(*ed, "MIDI learn"); p.learn("s1Attack"); save("_learn"); p.learn({}); click(*ed, "MIDI learn");
-  openWaves(*ed); save("_waves"); closeBoxes(*ed);
+  openWaves(*ed); save("_waves"); click(*ed, "XD-5"); save("_xd5"); closeBoxes(*ed);
   click(*ed, "Multis"); save("_multis"); click(*ed, "Drums"); save("_drums");
 }
 int main(int argc, char** argv) {
@@ -277,6 +311,7 @@ int main(int argc, char** argv) {
   }
   check(fine && heard, "all 16 effects sound and stay in range");
   multisAndDrums(p, expected, bankFile);
+  xd5Waves(p);
   midiLearn(p); window(p); factorySounds(roms, bankFile);
   p.loadPatches(bankFile);
 

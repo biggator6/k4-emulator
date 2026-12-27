@@ -21,6 +21,7 @@ struct Binding {
   void change(int v) const { begin(); set(juce::jlimit(low, high, v)); end(); }
 };
 Binding bindParameter(Processor&, const juce::String& fieldId);
+Binding bindWave(Processor&, Binding wave, Binding set);   // both wave sets as one list; the id stays that of the wave
 Binding bindOutput(Processor&);
 juce::String targetTitle(const Target&);        // "Section 2 Level"
 Binding bindData(Processor&, Target::Kind, const Field&, size_t offset);

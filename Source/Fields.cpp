@@ -17,6 +17,12 @@ juce::String noteName(int n) {
   static const char* names[] = {"C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"};
   return names[n % 12] + juce::String(n / 12 - 1);
 }
+juce::String waveText(int w) { return k4::isXd5(w) ? "XD " + juce::String(w - k4::kK4Waves + 1) : juce::String(w + 1); }
+int parseWave(const juce::String& s) {
+  const auto t = s.trim();
+  if (t.startsWithIgnoreCase("XD")) return k4::kK4Waves + juce::jlimit(1, k4::xd5::kCount, t.substring(2).getIntValue()) - 1;
+  return juce::jlimit(1, k4::kK4Waves, t.getIntValue()) - 1;
+}
 juce::String Field::text(int v) const {
   if (choices.size() > 0) return choices[juce::jlimit(0, choices.size() - 1, v - low)];
   if (isNote) return noteName(v);            // C-1 to G8, as the K4 shows it
@@ -94,6 +100,7 @@ static std::vector<Field> build() {
     pm(g, id("TimeKey"), "Times < key", 98 + i);
     pick(g, id("Vib"), "Vibrato", 54 + i, 1, 1, onOff);
     pick(g, id("Press"), "Pressure pitch", 54 + i, 0, 1, onOff);
+    pick(g, id("Set"), "Wave set", 34 + i, 1, 1, {"K4", "XD-5"});
   }
   for (int i = 0; i < 2; ++i) {
     const auto g = "f" + juce::String(i + 1);
@@ -169,6 +176,7 @@ const std::vector<Field>& drumKeyFields() {
       v.push_back({"tune" + g, "Tune", g, 6 + s, 0, 7, 0, 100, -50, {}});
       v.push_back({"decay" + g, "Decay", g, 4 + s, 0, 7, 0, 100, 0, {}});
     }
+    for (int s = 0; s < 2; ++s) v.push_back({"set" + juce::String(s + 1), "Wave set", juce::String(s + 1), s, 1, 1, 0, 1, 0, {"K4", "XD-5"}});
     return v;
   }();
   return f;

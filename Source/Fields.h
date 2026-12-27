@@ -43,6 +43,8 @@ inline size_t sectionStart(int section) { return (size_t) (12 + 8 * section); }
 inline size_t drumKeyStart(int key) { return (size_t) (11 + 11 * key); }   // key 0 is C2 (MIDI note 36)
 inline size_t laneStart(int submix) { return (size_t) (10 + 3 * submix); }
 juce::String noteName(int note);
+juce::String waveText(int wave);              // "1" to "256", then "XD 1" and so on
+int parseWave(const juce::String&);
 juce::String patchName(const uint8_t*);       // singles and multis start with a name of ten characters
 void setPatchName(uint8_t*, const juce::String&);
 inline juce::String patchName(const Patch& p) { return patchName(p.data()); }

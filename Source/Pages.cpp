@@ -32,8 +32,8 @@ SinglesPage::SinglesPage(Processor& p, Waves& w) : Page(p, w) {
     const auto g = "s" + juce::String(i + 1);
     const auto c = source(i);
     s.on = add<Toggle>(bind(g + "Mute"), c, "Source " + juce::String(i + 1), true);
-    s.wave = view(new WaveView(w, bind(g + "Wave"), c));
-    s.number = add<Picker>(bind(g + "Wave"), [v = s.wave](Picker&) { v->browse(); });
+    s.wave = view(new WaveView(w, bindWave(p, bind(g + "Wave"), bind(g + "Set")), c));
+    s.number = add<Picker>(bindWave(p, bind(g + "Wave"), bind(g + "Set")), [v = s.wave](Picker&) { v->browse(); });
     s.level = knob(bind(g + "Level"), c); s.coarse = knob(bind(g + "Coarse"), c); s.fine = knob(bind(g + "Fine"), c);
     const auto envelope = [&] { return EnvelopeView::Bindings{bind(g + "Delay"), bind(g + "Attack"), bind(g + "Decay"), bind(g + "Sustain"), bind(g + "Release")}; };
     s.mini = view(new EnvelopeView(envelope(), c, true));
@@ -288,8 +288,8 @@ DrumPage::DrumPage(Processor& p, Waves& w) : Page(p, w), seen((size_t) k4::Engin
     for (int i = 0; i < 2; ++i) {
       auto& s = pairOf[(size_t) i];
       const auto n = juce::String(i + 1);
-      s.view = new WaveView(w, bind("wave" + n), source(i)); views.add(s.view); addChildComponent(s.view);
-      s.wave = add<Picker>(bind("wave" + n), [v = s.view](Picker&) { v->browse(); });
+      s.view = new WaveView(w, bindWave(p, bind("wave" + n), bind("set" + n)), source(i)); views.add(s.view); addChildComponent(s.view);
+      s.wave = add<Picker>(bindWave(p, bind("wave" + n), bind("set" + n)), [v = s.view](Picker&) { v->browse(); });
       s.level = knob(bind("level" + n), source(i)); s.tune = knob(bind("tune" + n), source(i)); s.decay = knob(bind("decay" + n), source(i));
       for (auto* c : std::initializer_list<juce::Component*>{s.wave, s.level, s.tune, s.decay}) c->setVisible(false);
     }
@@ -355,7 +355,7 @@ void DrumPage::paint(juce::Graphics& g) {
       const auto a = juce::Rectangle<float>((float) r.getX() + 7, (float) r.getY() + 22 + (float) i * 26, (float) r.getWidth() - 14, 23);
       const auto p = waves.path(s.wave->binding.get(), a);
       g.setColour(source(i).withAlpha(0.2f + 0.75f * loud));
-      if (s.wave->binding.get() < 96) g.strokePath(p, juce::PathStrokeType(1.2f)); else g.fillPath(p);
+      if (k4::isCycle(s.wave->binding.get())) g.strokePath(p, juce::PathStrokeType(1.2f)); else g.fillPath(p);
     }
   }
   const auto key = noteName(k4::Engine::kFirstDrum + selected);

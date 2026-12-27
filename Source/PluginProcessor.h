@@ -53,6 +53,8 @@ class Processor : public juce::AudioProcessor, private juce::Timer {
   void setMultiEffectValue(const Field&, size_t offset, int value);
   void setDrumValue(const Field&, size_t offset, int value);
   const PatchBank& memory() const { return bank; }
+  int drumWave(int key, int source) const;     // 0-255, or higher for the XD-5 set
+  bool missesXd5(int drumKey) const;           // the single, or this drum key, uses XD-5 waves and their files are not there; -1 for the single
   juce::AudioProcessorValueTreeState state;
   juce::MidiKeyboardState keyboard;            // the keys in the window
   std::atomic<bool> keysPlayDrums{false};

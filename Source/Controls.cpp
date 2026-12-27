@@ -29,6 +29,21 @@ Binding bindParameter(Processor& p, const juce::String& id) {
   b.end = [param] { param->endChangeGesture(); };
   return b;
 }
+Binding bindWave(Processor& p, Binding wave, Binding set) {
+  Binding b = wave;
+  b.high = k4::kAllWaves - 1;
+  b.get = [wave, set] { return set.get() ? k4::kK4Waves + juce::jmin(wave.get(), k4::xd5::kCount - 1) : wave.get(); };
+  b.set = [&p, wave, set](int v) {
+    if (const auto roms = p.romSet(); k4::isXd5(v) && !(roms && roms->hasXd5()) && !set.get()) v = k4::kK4Waves - 1;   // nothing to choose there
+    const int s = k4::isXd5(v) ? 1 : 0, w = s ? v - k4::kK4Waves : v;
+    if (w != wave.get()) { wave.begin(); wave.set(w); wave.end(); }
+    if (s != set.get()) { set.begin(); set.set(s); set.end(); }
+  };
+  b.begin = b.end = [] {};
+  b.show = [](int v) { return waveText(v); };
+  b.parse = [](const juce::String& s) { return parseWave(s); };
+  return b;
+}
 Binding bindOutput(Processor& p) {
   Binding b;
   b.id = b.title = b.label = "output"; b.title = "Output level"; b.label = "Output"; b.low = -400; b.high = 120; b.middle = -1;

@@ -3,15 +3,16 @@
 #include "Controls.h"
 
 namespace k4plug {
-// Pictures of the 256 waves, drawn from the ROMs when first needed.
+// Pictures of the K4's 256 waves and the XD-5 set, drawn from the ROMs when first needed.
 class Waves {
  public:
   explicit Waves(const Processor& p) : proc(p) {}
   juce::Path path(int wave, juce::Rectangle<float> area);
+  bool hasXd5() const { const auto r = proc.romSet(); return r && r->hasXd5(); }
  private:
   const Processor& proc;
   std::shared_ptr<const RomSet> seen;
-  std::array<std::vector<std::pair<float, float>>, 256> shapes;
+  std::array<std::vector<std::pair<float, float>>, (size_t) k4::kAllWaves> shapes;
 };
 
 class WaveView : public juce::Component, public juce::SettableTooltipClient {
